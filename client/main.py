@@ -13,6 +13,9 @@ import sys
 
 log = logging.getLogger("mcr.main")
 
+# 已有实例在运行时本进程的退出码（run.bat 据此判断不是启动失败）
+ALREADY_RUNNING_EXIT_CODE = 10
+
 
 def apply_dark_title_bar(win):
     """Windows 10/11：把系统标题栏切到深色模式，与界面主题保持一致。"""
@@ -28,6 +31,25 @@ def apply_dark_title_bar(win):
                 break
     except Exception:  # noqa: BLE001
         pass
+
+
+def activate_existing_window(win):
+    """把已存在的主窗口带到前台（兼容最小化到托盘 / 被其他窗口遮挡的情况）。"""
+    try:
+        if not win.isVisible() or win.isMinimized():
+            win._show_from_tray()
+        else:
+            win.raise_()
+            win.activateWindow()
+    except Exception:  # noqa: BLE001
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.user32.SetForegroundWindow(int(win.winId()))
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def main():
@@ -55,7 +77,31 @@ def main():
     # 字号统一由 STYLE 里的 px 控制（原先 setPointSize 会被 QSS 的 px 覆盖，实际字号偏小）
     app.setFont(font)
 
+    # 单实例：exe / main.py 再次启动前先检查是否已有实例在运行；有则唤起已有窗口后直接退出
+    from mcr_single_instance import SingleInstanceGuard
+
+    guard = SingleInstanceGuard()
+    if not guard.acquire():
+        log.info("已有客户端实例在运行，本次启动直接退出")
+        try:
+            if sys.stdout:
+                sys.stdout.flush()
+            if sys.stderr:
+                sys.stderr.flush()
+            logging.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        # 专用退出码：让 run.bat 区分「已有实例，不重复运行」和真正的启动失败
+        os._exit(ALREADY_RUNNING_EXIT_CODE)
+    log.info("单实例锁已获取，作为主实例启动")
+
     win = MainWindow()
+
+    def _on_second_launch():
+        log.info("收到再次启动通知，显示已有窗口")
+        activate_existing_window(win)
+
+    guard.on_activate = _on_second_launch
     win.show()
     apply_dark_title_bar(win)
 
@@ -82,6 +128,7 @@ def main():
         win.shutdown()
     except Exception:  # noqa: BLE001
         pass
+    guard.close()
     # PySide6 在进程正常退出、析构剪贴板 QMimeData 包装对象时会段错误（Qt/Shiboken 已知问题），
     # 用 os._exit 直接结束进程，避免退出瞬间触发系统的“意外退出”崩溃提示。
     try:

@@ -112,16 +112,25 @@ class SecureChannel:
             pass
 
 
-def tcp_connect(host: str, port: int, timeout: float = 8.0) -> socket.socket:
+def tcp_connect(host: str, port: int, timeout: float = 8.0, recv_buf: int | None = None) -> socket.socket:
+    def _set_buf(s):
+        if recv_buf:
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, int(recv_buf))
+            except OSError:
+                pass
+
     # 数字 IP 直接走 connect，避免每次连接都做 getaddrinfo（某些系统上会卡数秒）
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         sock = socket.create_connection((host, port), timeout=timeout)
+        _set_buf(sock)
     else:
         family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
         sock = socket.socket(family, socket.SOCK_STREAM)
         sock.settimeout(timeout)
+        _set_buf(sock)
         try:
             sock.connect((host, port))
         except Exception:
@@ -305,7 +314,9 @@ class VideoReceiver:
     """连接被控端视频端口并逐块解密 H.264 Annex-B 数据。每条连接使用独立派生密钥。"""
 
     def __init__(self, host: str, port: int, auth_key: bytes, key: bytes):
-        self.sock = tcp_connect(host, port)
+        # 视频通道限制接收缓冲：解码跟不上时让 TCP 窗口尽快收紧，由被控端背压丢帧，
+        # 避免画面延迟在系统缓冲区里越积越大（打字/操作反馈越来越滞后）
+        self.sock = tcp_connect(host, port, recv_buf=128 * 1024)
         try:
             conn_salt = aux_handshake(self.sock, b"MCV1", auth_key)
             conn_key = derive_key(key, conn_salt, "video-conn")

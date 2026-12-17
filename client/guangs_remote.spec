@@ -4,6 +4,7 @@ from PyInstaller.utils.hooks import collect_submodules
 
 hidden = [
     "PySide6.QtMultimedia",
+    "PySide6.QtNetwork",
     "av",
     "numpy",
     "cryptography",

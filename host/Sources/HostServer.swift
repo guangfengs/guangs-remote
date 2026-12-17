@@ -862,7 +862,8 @@ final class HostServer {
             return
         }
         dlog("video attach")
-        SocketUtil.setSendBuffer(fd: fd, size: 2 * 1024 * 1024)
+        // 发送缓冲不宜过大：配合背压丢帧，避免内核里积压过多旧帧造成画面延迟
+        SocketUtil.setSendBuffer(fd: fd, size: 512 * 1024)
         let connKey = deriveKey(ikm: s.videoKey, salt: connSalt, info: "video-conn")
         let old = sink.attach(fd: fd, key: connKey)
         if old >= 0 && old != fd { close(old) }

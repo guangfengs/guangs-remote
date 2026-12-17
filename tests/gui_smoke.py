@@ -129,6 +129,20 @@ pump(30)
 tx = [m for m in captured if m.get("t") == "text"]
 check("输入法提交文字发送 text", len(tx) == 1 and tx[0]["text"] == "你好，远程", tx)
 
+# ---- Tab / Shift+Tab 必须发给远端，不能被本地焦点切换吞掉 ----
+captured.clear()
+video.setFocus()
+pump(40)
+QTest.keyClick(video, Qt.Key_Tab)
+pump(40)
+tk = [m for m in captured if m.get("t") == "key"]
+check("Tab 发送给远端且焦点留在画面", len(tk) == 2 and tk[0]["key"] == int(Qt.Key_Tab) and tk[0]["action"] == "down" and tk[1]["action"] == "up" and video.hasFocus(), (tk, video.hasFocus()))
+captured.clear()
+QTest.keyClick(video, Qt.Key_Backtab, Qt.ShiftModifier)
+pump(40)
+tk = [m for m in captured if m.get("t") == "key"]
+check("Shift+Tab 发送给远端且焦点留在画面", len(tk) == 2 and tk[0]["key"] == int(Qt.Key_Backtab) and "shift" in tk[0]["mods"] and video.hasFocus(), (tk, video.hasFocus()))
+
 # ---- fullscreen overlay & F11 ----
 captured.clear()
 video.setFocus()

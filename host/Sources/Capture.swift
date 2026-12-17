@@ -38,8 +38,17 @@ final class VideoSink {
     private(set) var framesSent: Int = 0
     private(set) var droppedFrames: Int = 0
     private var awaitKeyframe = false
+    // 发送队列中最多允许积压的字节数（按当前码率/帧率动态设置，约 2 帧 + 余量）
+    private var maxQueuedBytes = 300_000
+    private let keyQueuedLimit = 1_500_000
     // 背压丢帧后请求编码器立刻给一个关键帧
     var onNeedKeyframe: (() -> Void)?
+
+    func setMaxQueuedBytes(_ v: Int) {
+        lock.lock()
+        maxQueuedBytes = max(80_000, min(300_000, v))
+        lock.unlock()
+    }
 
     init() {}
 
@@ -113,11 +122,11 @@ final class VideoSink {
         if fd >= 0 {
             let queued = SocketUtil.sendQueueBytes(fd: fd)
             if !isKey {
-                if awaitKeyframe || queued > 300_000 {
+                if awaitKeyframe || queued > maxQueuedBytes {
                     if !awaitKeyframe {
                         awaitKeyframe = true
                         droppedFrames += 1
-                        dlog("sink backpressure: queued=\(queued) drop P-frame, request keyframe")
+                        dlog("sink backpressure: queued=\(queued) limit=\(maxQueuedBytes) drop P-frame, request keyframe")
                         onNeedKeyframe?()
                     }
                     return
@@ -126,7 +135,7 @@ final class VideoSink {
                 if awaitKeyframe {
                     // 等到的关键帧：允许发送，即使队列略高
                 }
-                if queued > 3_000_000 {
+                if queued > keyQueuedLimit {
                     droppedFrames += 1
                     awaitKeyframe = true
                     onNeedKeyframe?()
@@ -342,6 +351,9 @@ final class CaptureEngine {
             self.stopLocked()
             self.gen += 1
             let myGen = self.gen
+            // 队列积压上限按码率折算到约 2 帧，客户端解码跟不上时能尽早丢帧降延迟
+            let frameBytes = config.bitrate / 8 / max(1, config.fps)
+            self.sink.setMaxQueuedBytes(frameBytes * 2)
             // 会话期间始终捕获系统声音（客户端可随时打开/关闭收听，无需重启采集）
             let wantAudio = true
             dlog("capture.start gen=\(myGen) \(config.pixelWidth)x\(config.pixelHeight) bitrate=\(config.bitrate) audio=\(wantAudio)")

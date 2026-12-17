@@ -66,7 +66,12 @@ if /i "%1"=="debug" (
   exit /b 0
 )
 rem 用 pythonw 无窗口启动；如果 4 秒内就退出说明启动报错，转为带控制台重跑以显示错误
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = Start-Process -FilePath '%~dp0.venv\Scripts\pythonw.exe' -ArgumentList 'main.py' -WorkingDirectory '%~dp0' -PassThru; if ($p.WaitForExit(4000)) { exit 1 } else { exit 0 }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = Start-Process -FilePath '%~dp0.venv\Scripts\pythonw.exe' -ArgumentList 'main.py' -WorkingDirectory '%~dp0' -PassThru; if ($p.WaitForExit(4000)) { if ($p.ExitCode -eq 10) { exit 10 } else { exit 1 } } else { exit 0 }"
+if errorlevel 10 (
+  echo.
+  echo [guang's 远程] 程序已在运行，已把已有窗口带到前台，不重复启动。
+  exit /b 0
+)
 if errorlevel 1 goto startupfail
 exit /b 0
 

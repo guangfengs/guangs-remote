@@ -484,6 +484,12 @@ class VideoWidget(QWidget):
                 self.ctrl.send_input({"t": "text", "text": commit})
         ev.accept()
 
+    def focusNextPrevChild(self, next):
+        # 连接期间 Tab / Shift+Tab 必须发给远端，不能被 Qt 当成窗口内焦点切换
+        if self.ctrl.connected:
+            return False
+        return super().focusNextPrevChild(next)
+
     def focusOutEvent(self, ev):
         super().focusOutEvent(ev)
         self.update()

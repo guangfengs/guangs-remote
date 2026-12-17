@@ -38,8 +38,13 @@ final class VideoSink {
     private(set) var framesSent: Int = 0
     private(set) var droppedFrames: Int = 0
     private var awaitKeyframe = false
+    // 刚发完关键帧后的排空期：关键帧本身较大，队列仍高于高水位时不能立刻再次丢帧请求关键帧，
+    // 否则会形成「关键帧风暴」（每帧都变关键帧，画面反而更卡、延迟更大）
+    private var draining = false
+    private var lastKeyframeRequest: TimeInterval = 0
     // 发送队列中最多允许积压的字节数（按当前码率/帧率动态设置，约 2 帧 + 余量）
     private var maxQueuedBytes = 300_000
+    private var hardQueuedBytes = 600_000
     private let keyQueuedLimit = 1_500_000
     // 背压丢帧后请求编码器立刻给一个关键帧
     var onNeedKeyframe: (() -> Void)?
@@ -47,6 +52,7 @@ final class VideoSink {
     func setMaxQueuedBytes(_ v: Int) {
         lock.lock()
         maxQueuedBytes = max(80_000, min(300_000, v))
+        hardQueuedBytes = max(120_000, maxQueuedBytes * 2)
         lock.unlock()
     }
 
@@ -62,6 +68,8 @@ final class VideoSink {
         gopBytes = 0
         cacheValid = false
         awaitKeyframe = false
+        draining = false
+        lastKeyframeRequest = 0
     }
 
     // Called on video reconfiguration / session end: close the current video pipe and drop the cache.
@@ -76,6 +84,8 @@ final class VideoSink {
         gopBytes = 0
         cacheValid = false
         awaitKeyframe = false
+        draining = false
+        lastKeyframeRequest = 0
         return old
     }
 
@@ -97,6 +107,8 @@ final class VideoSink {
         self.key = SymmetricKey(data: newKey)
         self.counter = 0
         self.awaitKeyframe = false
+        self.draining = false
+        self.lastKeyframeRequest = 0
         dlog("sink.attach fd=\(newFD) cacheValid=\(cacheValid) cacheChunks=\(gopCache.count) gopBytes=\(gopBytes)")
         if cacheValid {
             for chunk in gopCache {
@@ -113,6 +125,8 @@ final class VideoSink {
         self.fd = -1
         self.counter = 0
         awaitKeyframe = false
+        draining = false
+        lastKeyframeRequest = 0
         return old
     }
 
@@ -121,27 +135,50 @@ final class VideoSink {
         defer { lock.unlock() }
         if fd >= 0 {
             let queued = SocketUtil.sendQueueBytes(fd: fd)
-            if !isKey {
-                if awaitKeyframe || queued > maxQueuedBytes {
-                    if !awaitKeyframe {
-                        awaitKeyframe = true
-                        droppedFrames += 1
-                        dlog("sink backpressure: queued=\(queued) limit=\(maxQueuedBytes) drop P-frame, request keyframe")
-                        onNeedKeyframe?()
-                    }
-                    return
-                }
-            } else {
-                if awaitKeyframe {
-                    // 等到的关键帧：允许发送，即使队列略高
-                }
+            if isKey {
                 if queued > keyQueuedLimit {
+                    // 队列太深，连关键帧也先不发；进入等关键帧状态，待队列排空后再重新请求
                     droppedFrames += 1
                     awaitKeyframe = true
-                    onNeedKeyframe?()
+                    draining = false
+                    lastKeyframeRequest = 0
+                    dlog("sink backpressure: queued=\(queued) keyLimit=\(keyQueuedLimit) drop keyframe")
                     return
                 }
                 awaitKeyframe = false
+                draining = true
+            } else {
+                if awaitKeyframe {
+                    // 等待关键帧期间丢弃 P 帧；等队列回落到高水位以下再请求关键帧（限频 0.25s）
+                    if queued <= maxQueuedBytes {
+                        let now = Date().timeIntervalSince1970
+                        if now - lastKeyframeRequest >= 0.25 {
+                            lastKeyframeRequest = now
+                            dlog("sink backpressure: queued=\(queued) drained, request keyframe")
+                            onNeedKeyframe?()
+                        }
+                    }
+                    return
+                }
+                if draining {
+                    if queued <= maxQueuedBytes {
+                        draining = false
+                    } else if queued > hardQueuedBytes {
+                        // 排空期仍持续积压，说明客户端确实消化不了，重新进入等待关键帧状态
+                        draining = false
+                        awaitKeyframe = true
+                        lastKeyframeRequest = 0
+                        droppedFrames += 1
+                        dlog("sink backpressure: queued=\(queued) hard=\(hardQueuedBytes) drop P-frame, await keyframe")
+                        return
+                    }
+                } else if queued > maxQueuedBytes {
+                    awaitKeyframe = true
+                    lastKeyframeRequest = 0
+                    droppedFrames += 1
+                    dlog("sink backpressure: queued=\(queued) limit=\(maxQueuedBytes) drop P-frame, await keyframe")
+                    return
+                }
             }
             if writeChunkLocked(chunk) {
                 framesSent += 1

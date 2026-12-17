@@ -1,0 +1,184 @@
+网易的“悠悠远程”是个好软件，支持收费，但是本人因为股票爆仓，暂时没法支付会员费用，所以用 AI 复刻了一版用于局域网远程控制的工具，仅用于 Win 端远程控制 Mac 端。后面有条件一定支持uu 远程。
+
+<p align="center">
+  <img src="assets/logo.png" width="120" alt="guang's 远程 Logo">
+</p>
+
+<h1 align="center">guang's 远程</h1>
+
+<p align="center"><b>Windows 主控 → Mac 被控 · 局域网直连远程桌面</b></p>
+
+---
+
+个人自用的局域网远程桌面工具（与网易 / UU 远程官方无任何关联）：在 Windows 上操作同一局域网里的 Mac。Mac 端是 Swift 原生 App（ScreenCaptureKit 捕获 + VideoToolbox H.264 硬件编码），Windows 端是 Python + PySide6 桌面客户端，全程局域网直连、端到端加密、不经过任何云端服务器。
+
+> 说明：为保住 macOS 已授予的「屏幕录制 / 辅助功能」权限，内部应用标识（`com.mcode.remotehost`）和可执行文件名（`MCodeRemoteHost`）保持不变，界面与显示名称均为 **guang's 远程**。
+
+## 功能特性
+
+**画面**
+- 原画级 H.264 视频流，四档画质：原画 · 按窗口 / 原画 · 全分辨率 / 高清 1920 / 流畅 1280
+- 多显示器切换、F11 全屏；调整窗口大小时按窗口尺寸自动重新配置编码
+- 状态栏实时显示帧率 / 码率 / 延迟
+
+**控制**
+- 鼠标移动 / 左键 / 右键 / 中键 / 双击 / 拖拽 / 滚轮，支持「滚轮反向」
+- 键位自动映射：**Ctrl → Command**、**Alt → Option**、**Win → Control**，Shift 不变（例如 Ctrl+C/V 就是 Mac 上的 Cmd+C/V）
+- 中文输入：Windows 输入法上屏的文字（含中文、emoji）以文字提交方式注入 Mac，不受 Mac 输入法影响
+
+**互通**
+- 剪贴板双向同步：文字 / 图片 / 文件 / 文件夹（>2GB 的文件上传前会确认）
+- 双向声音：
+  - **Mac 声音**（默认开）：把 Mac 的系统声音传回 Windows 播放
+  - **麦克风**（默认关）：把 Windows 麦克风采集的声音送到 Mac 播放（需要 Mac 有可用的音频输出设备；被控端菜单里可切换「Windows 麦克风播放到：系统默认输出 / BlackHole」，装 BlackHole 虚拟声卡后可给会议软件当麦克风用）
+- 局域网 UDP 广播自动发现 Mac（每 4 秒刷新，已配对会标注），也可手动输入地址；地址与设置自动记住
+- 被控端崩溃 / 网络中断时自动指数退避重连；Mac 端菜单点「断开当前连接」后客户端不再重连
+- 窗口关闭最小化到托盘，托盘右键可连接 · 断开 · 退出
+
+**安全**
+- 新设备首次连接时，Mac 端显示 6 位配对码，在 Windows 端输入后完成配对；已配对设备再次连接免配对码（每次连接需确认默认开启）
+- X25519 ECDH 握手 + HKDF-SHA256 派生会话密钥，控制 / 视频 / 文件 / 音频通道全部使用 ChaCha20-Poly1305 加密；每条辅助连接再派生独立密钥，避免 nonce 复用
+- 客户端会校验被控端的 HMAC 证明（`host_proof`），防止局域网内冒充被控端
+
+## 目录结构
+
+```
+.
+├── host/                  # Mac 被控端（Swift 原生 App，macOS 13+）
+│   ├── Sources/           # 捕获、编码、输入注入、剪贴板、声音、配对、发现、服务端
+│   ├── Info.plist
+│   ├── build.sh           # 编译 + 签名，输出到 host/build/MCodeRemoteHost.app
+│   ├── deploy.sh          # 编译并安装到 /Applications 后启动
+│   └── 启动被控端.command  # 双击启动（首次自动编译）
+├── client/                # Windows 主控端（Python 3.12+ / PySide6）
+│   ├── run.bat            # 双击自动创建 .venv、安装依赖并启动
+│   ├── run_debug.bat      # 带控制台的调试启动
+│   ├── build_exe.bat      # 在 Windows 上打包成单文件 exe（需先跑过一次 run.bat）
+│   ├── guangs_remote.spec # PyInstaller 打包配置（图标、assets、QtMultimedia 等）
+│   ├── main.py            # 入口
+│   ├── mcr_ui.py          # 主界面
+│   ├── mcr_proto.py       # 协议与加密通道
+│   ├── mcr_workers.py     # 视频解码、控制、文件传输线程
+│   ├── mcr_audio.py       # 双向声音
+│   ├── mcr_discover.py    # 局域网设备发现
+│   ├── mcr_devices.py     # 本机设备 ID 与已配对凭证
+│   ├── mcr_log.py         # 滚动日志
+│   └── requirements.txt
+├── assets/                # 图标、Logo、托盘图
+├── tests/gui_smoke.py     # 离屏 GUI 冒烟测试（开发用）
+└── tools/make_icons.py    # 图标生成脚本
+```
+
+## 快速开始
+
+### 1. Mac 被控端（macOS 13 及以上）
+
+1. 在项目根目录执行下面的命令编译（首次编译前先建好 `host/build` 目录），或者直接双击 `host/启动被控端.command` 自动编译并启动：
+
+   ```bash
+   mkdir -p host/build
+   (cd host && ./build.sh)
+   open host/build/MCodeRemoteHost.app
+   ```
+
+   也可以直接安装到「应用程序」：`(cd host && ./deploy.sh)`。
+
+2. 首次启动按系统提示授予两项权限（菜单栏图标里也能看到权限状态，点击未授权项可跳到对应设置页）：
+   - 系统设置 → 隐私与安全性 → **辅助功能** → 打开 guang's 远程被控端（列表里也可能显示为 MCodeRemoteHost）
+   - 系统设置 → 隐私与安全性 → **录屏与系统录音** → 打开 guang's 远程被控端
+3. 菜单栏出现「guang's 远程」图标：点击可查看 / 复制本机地址（如 `192.168.1.20:47800`）、查看已配对设备数量、开关「每次连接需确认」、断开当前连接、清除所有已配对设备、Windows 麦克风播放到（系统默认输出 / BlackHole）、退出等。
+
+> 被控端没有做 Apple 公证。如果 macOS 提示无法打开或已损坏，执行 `xattr -cr /Applications/MCodeRemoteHost.app`，或在「系统设置 → 隐私与安全性」里点「仍要打开」。
+>
+> 重新编译 / 重新部署后，如果签名发生变化（回退到 ad-hoc 签名），macOS 会作废已授权的辅助功能与录屏权限，需要把这两个开关分别关掉再重新打开。使用仓库里固定的签名证书（`host/signing/`）时重编译不需要重新授权。
+
+### 2. Windows 主控端
+
+**方式 A：源码运行（推荐先用这个确认能跑通）**
+
+1. 安装 Python 3.12（64 位，安装时勾选 **Add python.exe to PATH**）。
+2. 把 `client/` 整个文件夹（`assets/` 可一并放在同级，或用方式 B 打包进去）复制到 Windows，双击 `run.bat`。首次运行会自动创建 `.venv` 并通过清华镜像安装依赖（约 1–3 分钟，失败时自动改用官方源重试）。如果程序刚启动就退出，`run.bat` 会自动改用控制台方式重跑并停住显示错误信息；也可以直接双击 `run_debug.bat` 查看详细日志。
+3. 在顶部「发现设备」下拉框里选择自动搜索到的 Mac；或者手动在「Mac 地址」填入 Mac 菜单栏显示的地址（如 `192.168.1.20:47800`），点「连接」。
+4. 首次连接时，Mac 菜单栏会弹出带 6 位配对码的请求，在 Windows 客户端输入该配对码即可完成配对；之后同一台 Windows 再连接无需再输。
+
+**方式 B：打包成单个 exe（在 Windows 上执行）**
+
+> 本仓库在 macOS 上开发，PyInstaller 不能跨平台生成 Windows exe，所以 **exe 必须在 Windows 上打包**；打包脚本与配置已经写好，但尚未在真实 Windows 环境验证过产物。
+
+1. 先在 Windows 上双击一次 `run.bat`，准备好 `.venv` 和依赖（确认能正常连接）。
+2. 双击 `client/build_exe.bat`：会检查 / 安装 PyInstaller，执行 `guangs_remote.spec`（内嵌 `assets/` 与 `PySide6.QtMultimedia`、`av`、`numpy`、`cryptography`）生成单文件程序，并复制为 `client\dist\guang's 远程.exe`。
+3. 把这个 exe 复制到任意 Windows 电脑双击即可运行，无需安装 Python。日志位于 `%LOCALAPPDATA%\MCodeRemote\logs\client.log`。
+
+## 操作说明
+
+- **鼠标**：移动 / 左键 / 右键 / 中键 / 双击 / 拖拽 / 滚轮。滚轮方向与预期相反时，点亮工具栏的「滚轮反向」。
+- **键盘**：Windows 按键自动映射为 Mac 键位：**Ctrl → Command**、**Alt → Option**、**Win → Control**，Shift 不变。例如 Ctrl+A / C / V / Z 对应 Mac 的 Cmd+A / C / V / Z。
+- **中文输入**：Windows 输入法上屏的文字（含中文、emoji）以文字提交方式注入 Mac，不受 Mac 输入法影响；普通字母数字走物理按键（若 Mac 当前是中文输入法，物理字母会进入 Mac 的中文输入法，与在 Mac 上直接打字一致）。
+- **剪贴板**：文字 / 图片 / 文件 / 文件夹自动双向同步。Windows 复制 → Mac 直接 Cmd+V；Mac 复制 → Windows 直接 Ctrl+V。Mac 端落地位置为 `~/Library/Caches/MCodeRemote/Clipboard/<uuid>/`，Windows 端为临时目录（自动清理）。
+- **声音**：勾选「Mac 声音」把 Mac 的系统声音传回 Windows 播放；勾选「麦克风」把 Windows 麦克风的声音送到 Mac 播放。若 Windows 电脑没有麦克风输入设备，「麦克风」勾选框会自动置灰。
+- **画质 / 显示器**：工具栏可切换四档画质与显示器，F11 全屏。
+- **自动重连**：连接意外中断后状态栏会显示「连接中断，x 秒后自动重连…」，重连间隔逐步退避（0.6s → 1.2s → 2s → 3s → 5s → 8s），最多次数 30 次；被 Mac 端主动断开、或用户自己点「断开」时不会重连。
+- **托盘**：关闭窗口会最小化到托盘；托盘图标右键可显示主窗口、连接 / 断开、退出。地址、画质、滚轮反向、声音开关等设置会自动记住。
+- **发现设备**：启动后自动搜索，每 4 秒刷新一次，也可点「搜索」手动广播；发现列表里已配对设备标注「已配对」，新设备标注「新设备 · 需配对码」，选中即填入地址并尝试连接。
+
+## 安全说明（请务必阅读）
+
+- 无云端中转，数据只在局域网内直连。握手使用 X25519 ECDH → HKDF-SHA256 派生会话密钥，控制 / 视频 / 文件 / 音频通道全部使用 ChaCha20-Poly1305 加密（每条消息带单调递增计数器 nonce）。
+- 设备配对：首次连接时被控端生成 6 位配对码并弹窗显示 120 秒，输入错误最多 3 次；配对成功后双方保存设备级长期密钥，下次握手用 HMAC 证明身份（`mcr-client-v1` / `mcr-host-v1` 绑定双方随机数），不传输原始密钥。
+- 端口：`47800` 控制、`47801` 视频、`47802` 文件、`47803` 音频，`47899/UDP` 用于局域网设备发现。Mac 防火墙首次可能询问是否允许传入连接，请选择允许。
+- 如实说明的限制：
+  - 被控端监听 `0.0.0.0`（所有本机接口），**没有 IP 白名单**：同一局域网内任何设备都能发起连接请求。
+  - 准入门槛靠「每次连接需确认」（默认开启）：新设备必须输入 Mac 上显示的 6 位配对码才能配对，配对成功后该设备会保存密钥、之后免码连接。**关闭「每次连接需确认」后，局域网内任何设备都能直接连上来**——请不要关闭，或只在可信网络短暂使用。
+  - 不支持跨公网 / 内网穿透，仅建议在家庭 / 个人可信局域网使用；公共 Wi-Fi 下请退出被控端。
+  - 已配对设备密钥保存在本机（Mac：`~/Library/Application Support/MCodeRemote/trusted_devices.json`，Windows：`%APPDATA%\MCodeRemote\devices.json` 或 `~/Library/Application Support/MCodeRemote/devices.json`），文件权限 0600；不再信任某台设备时在 Mac 菜单里点「清除所有已配对设备」。
+
+## 已知限制
+
+本项目主要在 Mac 上开发。Mac 被控端已在真机做过端到端实测（原画捕获、键鼠真实注入、剪贴板文字 / 图片 / 文件双向、Mac 系统声音回传、Windows 麦克风 PCM 播放到 Mac、配对码流程、断线自动重连、Mac 端主动断开等）。
+
+**Windows 真机尚未完整实测**（目前只验证了 win_amd64 依赖 wheel 解析、离屏 GUI 冒烟测试与协议层测试），以下行为可能需要真实 Windows 环境继续确认：
+
+- Windows 资源管理器粘贴文件时的 CF_HDROP / 文件列表读取；
+- Windows 微软拼音等输入法的上屏行为；
+- 真实局域网 Wi-Fi 带宽 / 延迟下的原画流畅度（码率固定档位，无自适应）；
+- Windows 端麦克风采集与播放的设备兼容性（开发机没有麦克风输入设备，只验证了无设备时的置灰逻辑与合成 PCM 的协议链路）；
+- Mac 端用 BlackHole 虚拟声卡接收 Windows 麦克风的选项（开发机未安装 BlackHole，代码路径未实测，默认走系统默认输出）；
+- `client/build_exe.bat` 打包出的 exe（脚本按 PyInstaller 官方写法编写，但本机没有 Windows / PyInstaller，未实际打包验证）。
+
+其他限制：
+
+- 仅支持 Windows 控制 Mac，不支持反向控制，也不支持 macOS / Linux 作为主控端；
+- 被控端仅支持 macOS 13 及以上；
+- 被控时 Mac 保持亮屏、不休眠（会话期间持有 IOPMAssertion），键鼠注入期间 Mac 端系统设置里需保持「辅助功能」授权。
+
+## 开发与调试
+
+- **重新部署被控端**：`(cd host && ./deploy.sh)` 会编译并安装到 `/Applications` 后启动。签名身份变化后如权限失效，可执行：
+  ```bash
+  tccutil reset Accessibility com.mcode.remotehost
+  tccutil reset ScreenCapture com.mcode.remotehost
+  ```
+  再重启 App 按提示重新授权。
+- **被控端调试日志 + 自动批准（仅测试用）**：
+  ```bash
+  launchctl setenv MCR_DEBUG 1
+  launchctl setenv MCR_LOG_FILE /tmp/mcr_host_debug.log
+  launchctl setenv MCR_AUTO_APPROVE 1
+  open host/build/MCodeRemoteHost.app
+  # 测完恢复默认（每次连接需确认）：
+  launchctl unsetenv MCR_DEBUG
+  launchctl unsetenv MCR_LOG_FILE
+  launchctl unsetenv MCR_AUTO_APPROVE
+  pkill -f MCodeRemoteHost
+  ```
+- **GUI 冒烟测试**（需被控端以 `MCR_AUTO_APPROVE=1` 运行）：
+  `QT_QPA_PLATFORM=offscreen client/.venv/bin/python tests/gui_smoke.py`
+- **客户端测试钩子环境变量**：`MCR_AUTOCONNECT=地址:端口`（启动后自动连接）、`MCR_TEST_SHOT=路径`（窗口截图）、`MCR_TEST_QUIT=秒`（延时退出）。
+- **客户端日志**：`%LOCALAPPDATA%\MCodeRemote\logs\client.log`（非 Windows 环境为 `~/.local/state/MCodeRemote/logs/client.log`），滚动保留 3 个 2MB 文件。
+- **提交仓库前请注意**：不要提交 `host/signing/` 下的签名证书与私钥（`mcr.p12`、`*.pem`）、`client/.venv/`、`__pycache__/` 以及编译产物 `host/build/`、`build/compile.log`、`client/build/`、`client/dist/` 等本机文件；发布的 zip 里也不要包含 `host/signing/`。
+
+## 声明
+
+- 本项目为个人自用和学习交流用途，由 AI 辅助复刻编写，与网易及「悠悠远程 / UU 远程」官方没有任何关联。
+- 如果经济条件允许，请支持正版 UU 远程。
+- 软件按「现状」提供，不保证稳定性与兼容性，使用风险自负。

@@ -1,0 +1,952 @@
+import Foundation
+import CryptoKit
+import AppKit
+import CoreGraphics
+import ScreenCaptureKit
+import IOKit.pwr_mgt
+
+struct DisplayInfo {
+    let id: CGDirectDisplayID
+    let name: String
+    let frame: CGRect
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let isMain: Bool
+}
+
+final class Session {
+    let channel: SecureChannel
+    let clientName: String
+    let clientDeviceId: String?
+    let peerIP: String
+    let token: Data
+    let sessionBytes: Data
+    let salt: Data
+    let videoKey: Data
+    let h2fKey: Data
+    let c2fKey: Data
+    let audioSendKey: Data
+    let audioRecvKey: Data
+    let input = InputController()
+    let displays: [DisplayInfo]
+    var displayID: CGDirectDisplayID
+
+    private let auxLock = NSLock()
+    private var auxFDs: Set<Int32> = []
+
+    init(channel: SecureChannel, clientName: String, clientDeviceId: String?, peerIP: String, token: Data, sessionBytes: Data, salt: Data, videoKey: Data, h2fKey: Data, c2fKey: Data, audioSendKey: Data, audioRecvKey: Data, displays: [DisplayInfo], displayID: CGDirectDisplayID) {
+        self.channel = channel
+        self.clientName = clientName
+        self.clientDeviceId = clientDeviceId
+        self.peerIP = peerIP
+        self.token = token
+        self.sessionBytes = sessionBytes
+        self.salt = salt
+        self.videoKey = videoKey
+        self.h2fKey = h2fKey
+        self.c2fKey = c2fKey
+        self.audioSendKey = audioSendKey
+        self.audioRecvKey = audioRecvKey
+        self.displays = displays
+        self.displayID = displayID
+    }
+
+    func addAuxFD(_ fd: Int32) {
+        auxLock.lock()
+        auxFDs.insert(fd)
+        auxLock.unlock()
+    }
+
+    func removeAuxFD(_ fd: Int32) {
+        auxLock.lock()
+        auxFDs.remove(fd)
+        auxLock.unlock()
+    }
+
+    func shutdownAux() {
+        auxLock.lock()
+        let fds = auxFDs
+        auxFDs.removeAll()
+        auxLock.unlock()
+        for fd in fds {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+        }
+    }
+}
+
+final class HostServer {
+    let sink: VideoSink
+    let audioSink: AudioSink
+    let capture: CaptureEngine
+    let clipboard: ClipboardManager
+    let micPlayer: MicPlayer
+    let deviceStore: DeviceStore
+    let portBase: UInt16
+    var onStateChange: (() -> Void)?
+    private(set) var autoApprove = false
+    private(set) var micUseBlackHole = false
+
+    private var discovery: DiscoveryService?
+    private let stateLock = NSLock()
+    private var session: Session?
+    private var displays: [DisplayInfo] = []
+    private var listenFDs: [Int32] = []
+    private var started = false
+    private var sleepAssertions: [IOPMAssertionID] = []
+
+    init(sink: VideoSink, audioSink: AudioSink, capture: CaptureEngine, clipboard: ClipboardManager, micPlayer: MicPlayer, deviceStore: DeviceStore, portBase: UInt16) {
+        self.sink = sink
+        self.audioSink = audioSink
+        self.capture = capture
+        self.clipboard = clipboard
+        self.micPlayer = micPlayer
+        self.deviceStore = deviceStore
+        self.portBase = portBase
+    }
+
+    func currentSessionInfo() -> (name: String, ip: String)? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let s = session else { return nil }
+        return (s.clientName, s.peerIP)
+    }
+
+    var hasActiveSession: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return session != nil
+    }
+
+    func setAutoApprove(_ v: Bool) {
+        stateLock.lock()
+        autoApprove = v
+        stateLock.unlock()
+    }
+
+    func pairedDeviceCount() -> Int { deviceStore.count() }
+
+    func forgetAllPairedDevices() {
+        deviceStore.forgetAll()
+        DispatchQueue.main.async { self.onStateChange?() }
+    }
+
+    func hasBlackHole() -> Bool { MicPlayer.hasBlackHole() }
+
+    func setMicUseBlackHole(_ on: Bool) {
+        stateLock.lock()
+        micUseBlackHole = on
+        stateLock.unlock()
+        micPlayer.setUseBlackHole(on)
+        DispatchQueue.main.async { self.onStateChange?() }
+    }
+
+    // MARK: - Sleep assertions
+
+    private func beginSleepAssertions() {
+        stateLock.lock()
+        let already = !sleepAssertions.isEmpty
+        let ids = sleepAssertions
+        stateLock.unlock()
+        if already || !ids.isEmpty { return }
+        var created: [IOPMAssertionID] = []
+        for (type, reason) in [
+            (kIOPMAssertionTypePreventUserIdleSystemSleep, "guang's 远程正在被远程控制"),
+            (kIOPMAssertionTypePreventUserIdleDisplaySleep, "guang's 远程正在被远程控制")
+        ] {
+            var id: IOPMAssertionID = 0
+            let r = IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), reason as CFString, &id)
+            if r == kIOReturnSuccess { created.append(id) }
+        }
+        stateLock.lock()
+        sleepAssertions = created
+        stateLock.unlock()
+        dlog("sleep assertions on count=\(created.count)")
+    }
+
+    private func endSleepAssertions() {
+        stateLock.lock()
+        let ids = sleepAssertions
+        sleepAssertions = []
+        stateLock.unlock()
+        for id in ids {
+            IOPMAssertionRelease(id)
+        }
+        if !ids.isEmpty { dlog("sleep assertions off") }
+    }
+
+    // MARK: - Start / stop
+
+    func start() -> Bool {
+        var fds: [Int32] = []
+        for offset in UInt16(0)...UInt16(3) {
+            guard let f = SocketUtil.listenTCP(port: portBase + offset) else {
+                for x in fds { close(x) }
+                return false
+            }
+            fds.append(f)
+        }
+        listenFDs = fds
+        started = true
+        startAcceptLoop(fd: fds[0], kind: "control")
+        startAcceptLoop(fd: fds[1], kind: "video")
+        startAcceptLoop(fd: fds[2], kind: "files")
+        startAcceptLoop(fd: fds[3], kind: "audio")
+        discovery = DiscoveryService(portBase: portBase, hostId: deviceStore.hostId, name: deviceStore.hostName)
+        _ = discovery?.start()
+        clipboard.onChange = { [weak self] msg in self?.sendControl(msg) }
+        clipboard.start()
+        refreshDisplays {}
+        return true
+    }
+
+    func stop() {
+        discovery?.stop()
+        capture.stop()
+        micPlayer.stop()
+        let s: Session?
+        stateLock.lock()
+        s = session
+        session = nil
+        stateLock.unlock()
+        if let s = s {
+            s.input.releaseAll()
+            s.channel.shutdown()
+            s.shutdownAux()
+        }
+        let old = sink.resetStream()
+        if old >= 0 { close(old) }
+        let oldA = audioSink.resetStream()
+        if oldA >= 0 { close(oldA) }
+        for f in listenFDs { close(f) }
+        listenFDs = []
+        endSleepAssertions()
+    }
+
+    // 菜单栏「断开当前连接」：先发 bye 通知客户端（客户端据此停止自动重连），再关闭控制通道
+    func disconnectCurrent() {
+        stateLock.lock()
+        let s = session
+        stateLock.unlock()
+        guard let s = s else { return }
+        _ = s.channel.sendJSON(["t": "bye", "reason": "host-disconnect"])
+        s.input.releaseAll()
+        s.channel.shutdown()
+        s.shutdownAux()
+        DispatchQueue.main.async { self.onStateChange?() }
+    }
+
+    // MARK: - Displays & config
+
+    static func fetchDisplaysAsync() async -> [DisplayInfo] {
+        var list: [DisplayInfo] = []
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            for (idx, d) in content.displays.enumerated() {
+                let f = d.frame
+                let pw = max(Int(f.width), CGDisplayPixelsWide(d.displayID))
+                let ph = max(Int(f.height), CGDisplayPixelsHigh(d.displayID))
+                list.append(DisplayInfo(id: d.displayID, name: "显示器 \(idx + 1)", frame: f, pixelWidth: pw, pixelHeight: ph, isMain: d.displayID == CGMainDisplayID()))
+            }
+            dlog("fetchDisplays ok count=\(list.count)")
+        } catch {
+            dlog("fetchDisplays error: \(error.localizedDescription)")
+        }
+        return list
+    }
+
+    func refreshDisplays(completion: @escaping () -> Void) {
+        Task {
+            let list = await Self.fetchDisplaysAsync()
+            DispatchQueue.main.async {
+                if !list.isEmpty {
+                    self.stateLock.lock()
+                    self.displays = list
+                    self.stateLock.unlock()
+                }
+                completion()
+                self.onStateChange?()
+            }
+        }
+    }
+
+    // 同步获取显示器列表（用于连接时列表仍为空的情况，例如刚启动或权限刚授予）
+    private func fetchDisplaysSync() -> [DisplayInfo] {
+        let sem = DispatchSemaphore(value: 0)
+        var result: [DisplayInfo] = []
+        Task {
+            result = await Self.fetchDisplaysAsync()
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 3.0)
+        return result
+    }
+
+    private func currentDisplays() -> [DisplayInfo] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return displays
+    }
+
+    // quality: native(按窗口) / full(全分辨率) / hd(上限1920) / smooth(上限1280)
+    // fitW/fitH: 客户端画面区域的物理像素尺寸；除 full 外都按窗口缩小，避免白解码大画面
+    private func makeConfig(for d: DisplayInfo, quality: String, fitW: Int?, fitH: Int?) -> CaptureEngine.Config {
+        let nw = max(2, d.pixelWidth)
+        let nh = max(2, d.pixelHeight)
+        var scale = 1.0
+        var capBitrate = 24_000_000
+        switch quality {
+        case "smooth":
+            scale = min(1.0, 1280.0 / Double(max(nw, nh)))
+            if scale >= 0.999 && nw > 1600 { scale = 0.75 }
+            capBitrate = 6_000_000
+        case "hd":
+            scale = min(1.0, 1920.0 / Double(max(nw, nh)))
+            if scale >= 0.999 && nw > 1600 { scale = 0.85 }
+            capBitrate = 12_000_000
+        case "full":
+            scale = 1.0
+            capBitrate = 24_000_000
+        default:
+            scale = 1.0
+            capBitrate = 24_000_000
+        }
+        if quality != "full", let fw = fitW, let fh = fitH, fw > 0, fh > 0 {
+            let fitScale = min(Double(fw) / Double(nw), Double(fh) / Double(nh))
+            scale = min(scale, fitScale)
+        }
+        var w = Int((Double(nw) * scale).rounded()) & ~1
+        var h = Int((Double(nh) * scale).rounded()) & ~1
+        w = max(2, min(w, nw & ~1))
+        h = max(2, min(h, nh & ~1))
+        var bitrate = capBitrate
+        if quality != "full" {
+            bitrate = min(capBitrate, max(1_500_000, Int(Double(w * h) * 6.0)))
+        }
+        return CaptureEngine.Config(displayID: d.id, pixelWidth: w, pixelHeight: h, fps: 30, bitrate: bitrate, frame: d.frame)
+    }
+
+    // MARK: - Control channel
+
+    private func sendControl(_ msg: [String: Any]) {
+        stateLock.lock()
+        let s = session
+        stateLock.unlock()
+        guard let s = s else { return }
+        _ = s.channel.sendJSON(msg)
+    }
+
+    private func startAcceptLoop(fd: Int32, kind: String) {
+        let t = Thread { [weak self] in
+            while true {
+                guard let accepted = SocketUtil.acceptOne(listenFD: fd) else {
+                    if errno == EINTR { continue }
+                    break
+                }
+                let cfd = accepted.fd
+                let ip = accepted.ip
+                guard let self = self else { close(cfd); break }
+                let th = Thread { [weak self] in
+                    guard let self = self else { close(cfd); return }
+                    switch kind {
+                    case "control": self.handleControl(fd: cfd, ip: ip)
+                    case "video": self.handleVideo(fd: cfd)
+                    case "audio": self.handleAudio(fd: cfd)
+                    default: self.handleFiles(fd: cfd)
+                    }
+                }
+                th.name = "mcr.\(kind)"
+                th.start()
+            }
+        }
+        t.name = "mcr.accept.\(kind)"
+        t.start()
+    }
+
+    private enum AuthResult {
+        case ok(secret: Data?, clientId: String?, paired: Bool)
+        case fail(reason: String)
+    }
+
+    // 认证：
+    // 1) 关闭「每次连接需确认」→ 直接放行
+    // 2) 已配对设备：hello 里带 HMAC(secret, clientNonce||hostNonce) 证明，直接放行（双向验证）
+    // 3) 新设备：显示 6 位配对码，客户端输入正确后配对并下发 secret
+    private func authenticate(channel: SecureChannel, fd: Int32, helloObj: [String: Any], clientName cleanName: String, ip: String, nonces: Data) -> AuthResult {
+        let clientName = cleanName
+        let devHex = (helloObj["device"] as? String) ?? ""
+        let proof = (helloObj["proof"] as? String) ?? ""
+        stateLock.lock()
+        let auto = autoApprove
+        stateLock.unlock()
+        if auto {
+            return .ok(secret: nil, clientId: devHex.isEmpty ? nil : devHex, paired: false)
+        }
+        if !devHex.isEmpty, let stored = deviceStore.secret(for: devHex), !proof.isEmpty {
+            let expect = hmacHex(key: stored, data: Data("mcr-client-v1".utf8) + nonces)
+            if constantTimeEquals(Data(expect.utf8), Data(proof.utf8)) {
+                deviceStore.touch(clientId: devHex, name: clientName)
+                dlog("auth: trusted device \(devHex)")
+                return .ok(secret: stored, clientId: devHex, paired: false)
+            }
+            dlog("auth: proof mismatch for device \(devHex)")
+        }
+
+        let code = String(format: "%06d", Int.random(in: 0..<1_000_000))
+        let prompt = PairingPrompt(code: code, clientName: clientName, ip: ip)
+        prompt.show()
+        dlog("auth: pairing required client=\(cleanName) ip=\(ip) dev=\(devHex) code=\(code)")
+        defer { prompt.close() }
+        guard channel.sendJSON(["t": "pair", "need": true]) else { return .fail(reason: "denied") }
+        while true {
+            if prompt.isCancelled() { return .fail(reason: "denied") }
+            if prompt.isExpired() { return .fail(reason: "pair-timeout") }
+            if !SocketUtil.waitReadable(fd: fd, timeoutMs: 400) { continue }
+            guard let data = channel.recvPlain() else { return .fail(reason: "denied") }
+            guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let t = obj["t"] as? String else { continue }
+            switch t {
+            case "pair_code":
+                let given = ((obj["code"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if given == code {
+                    let clientId = devHex.isEmpty ? hexEncode(randomBytes(8)) : devHex
+                    let secret = randomBytes(32)
+                    deviceStore.remember(clientId: clientId, name: clientName, secret: secret)
+                    dlog("auth: pair ok clientId=\(clientId)")
+                    DispatchQueue.main.async { self.onStateChange?() }
+                    return .ok(secret: secret, clientId: clientId, paired: true)
+                }
+                let left = prompt.wrongAttempt()
+                dlog("auth: wrong code left=\(left)")
+                if left <= 0 { return .fail(reason: "pair-failed") }
+                _ = channel.sendJSON(["t": "pair", "need": true, "wrong": true, "left": left])
+            case "pair_cancel", "bye":
+                return .fail(reason: "denied")
+            default:
+                break
+            }
+        }
+    }
+
+    private func handleControl(fd: Int32, ip: String) {
+        defer { close(fd) }
+        guard let head = SocketUtil.readExact(fd: fd, n: 4), head == Data("MCR2".utf8) else { return }
+        guard let rest = SocketUtil.readExact(fd: fd, n: 48) else { return }
+        // rest = clientPub(32) + clientNonce(16)
+        let clientPub = rest.subdata(in: 0..<32)
+        let clientNonce = rest.subdata(in: 32..<48)
+
+        let hostPriv = Curve25519.KeyAgreement.PrivateKey()
+        let hostPub = hostPriv.publicKey.rawRepresentation
+        let hostNonce = randomBytes(16)
+        let hostDeviceId = hexDecode(deviceStore.hostId) ?? randomBytes(16)
+        guard SocketUtil.writeAll(fd: fd, data: Data("MCS2".utf8) + hostPub + hostNonce + hostDeviceId) else { return }
+
+        let shared: SharedSecret
+        do {
+            let peerKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: clientPub)
+            shared = try hostPriv.sharedSecretFromKeyAgreement(with: peerKey)
+        } catch {
+            return
+        }
+        let salt = clientNonce + hostNonce
+        let sessionKey = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt, sharedInfo: Data("mcode-remote-v1".utf8), outputByteCount: 64)
+        let sessionBytes = sessionKey.withUnsafeBytes { Data($0) }
+        let c2h = sessionBytes.subdata(in: 0..<32)
+        let h2c = sessionBytes.subdata(in: 32..<64)
+        let channel = SecureChannel(fd: fd, sendKey: h2c, recvKey: c2h)
+
+        guard let first = channel.recvPlain(),
+              let helloObj = (try? JSONSerialization.jsonObject(with: first)) as? [String: Any],
+              (helloObj["t"] as? String) == "hello" else { return }
+        let clientName = (helloObj["name"] as? String) ?? "Windows 电脑"
+        let cleanName = String(clientName.prefix(64))
+
+        stateLock.lock()
+        let busy = session != nil
+        stateLock.unlock()
+        if busy {
+            _ = channel.sendJSON(["t": "welcome", "ok": false, "reason": "busy"])
+            return
+        }
+
+        let auth = authenticate(channel: channel, fd: fd, helloObj: helloObj, clientName: cleanName, ip: ip, nonces: salt)
+        let secret: Data?
+        let clientDeviceId: String?
+        let paired: Bool
+        switch auth {
+        case .fail(let reason):
+            dlog("auth failed reason=\(reason) ip=\(ip)")
+            _ = channel.sendJSON(["t": "welcome", "ok": false, "reason": reason])
+            return
+        case .ok(let s, let cid, let p):
+            secret = s
+            clientDeviceId = cid
+            paired = p
+        }
+
+        stateLock.lock()
+        let busy2 = session != nil
+        stateLock.unlock()
+        if busy2 {
+            _ = channel.sendJSON(["t": "welcome", "ok": false, "reason": "busy"])
+            return
+        }
+
+        var displaysCopy = currentDisplays()
+        if displaysCopy.isEmpty {
+            displaysCopy = fetchDisplaysSync()
+            if !displaysCopy.isEmpty {
+                stateLock.lock()
+                displays = displaysCopy
+                stateLock.unlock()
+            }
+        }
+        guard !displaysCopy.isEmpty else {
+            dlog("rejecting: no displays available (screenRecording=\(CGPreflightScreenCaptureAccess()))")
+            _ = channel.sendJSON(["t": "welcome", "ok": false, "reason": "no-display"])
+            return
+        }
+        let chosen = displaysCopy.first(where: { $0.isMain }) ?? displaysCopy[0]
+        let quality = (helloObj["quality"] as? String) ?? "native"
+        var fitW: Int? = nil
+        var fitH: Int? = nil
+        if let fitArr = helloObj["fit"] as? [Any], fitArr.count == 2 {
+            fitW = (fitArr[0] as? NSNumber)?.intValue
+            fitH = (fitArr[1] as? NSNumber)?.intValue
+        }
+        let cfg = makeConfig(for: chosen, quality: quality, fitW: fitW, fitH: fitH)
+        let token = randomBytes(32)
+        let videoKey = deriveKey(ikm: sessionBytes, salt: salt, info: "video-h2c")
+        let h2fKey = deriveKey(ikm: sessionBytes, salt: salt, info: "file-h2c")
+        let c2fKey = deriveKey(ikm: sessionBytes, salt: salt, info: "file-c2h")
+        let audioSendKey = deriveKey(ikm: sessionBytes, salt: salt, info: "audio-h2c")
+        let audioRecvKey = deriveKey(ikm: sessionBytes, salt: salt, info: "audio-c2h")
+
+        let sess = Session(channel: channel, clientName: cleanName, clientDeviceId: clientDeviceId, peerIP: ip, token: token, sessionBytes: sessionBytes, salt: salt, videoKey: videoKey, h2fKey: h2fKey, c2fKey: c2fKey, audioSendKey: audioSendKey, audioRecvKey: audioRecvKey, displays: displaysCopy, displayID: chosen.id)
+        sess.input.setDisplayFrame(chosen.frame)
+
+        var displaysJSON: [[String: Any]] = []
+        for (i, d) in displaysCopy.enumerated() {
+            displaysJSON.append(["index": i, "name": d.name, "width": d.pixelWidth, "height": d.pixelHeight, "main": d.isMain])
+        }
+        var welcome: [String: Any] = [
+            "t": "welcome",
+            "ok": true,
+            "token": hexEncode(token),
+            "displays": displaysJSON,
+            "video": ["w": cfg.pixelWidth, "h": cfg.pixelHeight, "fps": cfg.fps],
+            "clipboard": clipboard.enabled,
+            "accessibility": AXIsProcessTrusted(),
+            "portBase": Int(portBase),
+            "device": deviceStore.hostId,
+            "name": deviceStore.hostName,
+            "audio": ["rate": 48000, "ch": 2, "bits": 16],
+            "paired": paired
+        ]
+        if let secret = secret {
+            welcome["host_proof"] = hmacHex(key: secret, data: Data("mcr-host-v1".utf8) + salt)
+            if paired {
+                welcome["pair_secret"] = hexEncode(secret)
+            }
+        }
+        // 先原子认领会话槽并重置辅助流，再发 welcome：
+        // 客户端收到 welcome 后会立刻连 video/audio/files，若此时 session 还没装上，辅助连接会被拒。
+        stateLock.lock()
+        if session != nil {
+            stateLock.unlock()
+            _ = channel.sendJSON(["t": "welcome", "ok": false, "reason": "busy"])
+            return
+        }
+        session = sess
+        stateLock.unlock()
+
+        let oldFD = sink.resetStream()
+        if oldFD >= 0 { close(oldFD) }
+        let oldAFD = audioSink.resetStream()
+        if oldAFD >= 0 { close(oldAFD) }
+        sink.setKey(videoKey)
+        clipboard.resetBaseline()
+
+        guard channel.sendJSON(welcome) else {
+            stateLock.lock()
+            if session === sess { session = nil }
+            stateLock.unlock()
+            return
+        }
+        beginSleepAssertions()
+
+        dlog("session accepted name=\(cleanName) ip=\(ip) cfg=\(cfg.pixelWidth)x\(cfg.pixelHeight)@\(cfg.bitrate) audioCap=\(audioSink.hasListener)")
+        capture.start(config: cfg) { [weak self] err in
+            if let err = err {
+                dlog("capture start failed: \(err.localizedDescription)")
+                self?.sendControl(["t": "error", "msg": "屏幕捕获启动失败：\(err.localizedDescription)"])
+            } else {
+                dlog("capture start completed OK")
+            }
+        }
+        DispatchQueue.main.async { self.onStateChange?() }
+
+        recvLoop: while let data = channel.recvPlain() {
+            guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let t = obj["t"] as? String else { continue }
+            switch t {
+            case "mm":
+                sess.input.move(nx: obj["x"] as? Double ?? 0, ny: obj["y"] as? Double ?? 0)
+            case "mb":
+                sess.input.button(
+                    nx: obj["x"] as? Double ?? 0,
+                    ny: obj["y"] as? Double ?? 0,
+                    buttonName: obj["b"] as? String ?? "l",
+                    down: obj["down"] as? Bool ?? false,
+                    clicks: obj["clicks"] as? Int ?? 1
+                )
+            case "scroll":
+                sess.input.scroll(
+                    dx: obj["dx"] as? Double ?? 0,
+                    dy: obj["dy"] as? Double ?? 0,
+                    nx: obj["x"] as? Double ?? 0,
+                    ny: obj["y"] as? Double ?? 0,
+                    pixels: obj["px"] as? Bool ?? false
+                )
+            case "key":
+                sess.input.key(qtKey: obj["key"] as? Int ?? 0, down: (obj["action"] as? String) == "down", mods: obj["mods"] as? [String] ?? [])
+            case "text":
+                sess.input.insertText(obj["text"] as? String ?? "")
+            case "clipboard":
+                if (obj["kind"] as? String) == "text", let text = obj["text"] as? String {
+                    clipboard.applyRemoteText(text)
+                }
+            case "video_config":
+                var fw: Int? = nil
+                var fh: Int? = nil
+                if let fitArr = obj["fit"] as? [Any], fitArr.count == 2 {
+                    fw = (fitArr[0] as? NSNumber)?.intValue
+                    fh = (fitArr[1] as? NSNumber)?.intValue
+                }
+                handleVideoConfig(sess: sess, quality: obj["quality"] as? String ?? "native", displayIndex: obj["display"] as? Int, fitW: fw, fitH: fh)
+            case "ping":
+                let ts = obj["ts"] as? Double ?? 0
+                _ = channel.sendJSON(["t": "pong", "ts": ts])
+            case "bye":
+                break recvLoop
+            default:
+                break
+            }
+        }
+
+        dlog("session recv loop ended, cleaning up")
+        sess.input.releaseAll()
+        sess.shutdownAux()
+        stateLock.lock()
+        if session === sess { session = nil }
+        stateLock.unlock()
+        let old = sink.resetStream()
+        if old >= 0 { close(old) }
+        let oldA = audioSink.resetStream()
+        if oldA >= 0 { close(oldA) }
+        // 关闭后若有已连接的音频/文件辅助连接仍挂着，上面的 shutdownAux 已让其读循环退出
+        capture.stop()
+        micPlayer.stop()
+        endSleepAssertions()
+        DispatchQueue.main.async { self.onStateChange?() }
+    }
+
+    private func handleVideoConfig(sess: Session, quality: String, displayIndex: Int?, fitW: Int?, fitH: Int?) {
+        let list = sess.displays
+        var target: DisplayInfo? = nil
+        if let idx = displayIndex, idx >= 0, idx < list.count {
+            target = list[idx]
+        } else {
+            target = list.first(where: { $0.id == sess.displayID }) ?? list.first
+        }
+        guard let d = target else {
+            _ = sess.channel.sendJSON(["t": "error", "msg": "找不到显示器"])
+            return
+        }
+        let cfg = makeConfig(for: d, quality: quality, fitW: fitW, fitH: fitH)
+        let cur = capture.currentConfig
+        if let c = cur, c.pixelWidth == cfg.pixelWidth, c.pixelHeight == cfg.pixelHeight, c.bitrate == cfg.bitrate, c.fps == cfg.fps, c.displayID == cfg.displayID {
+            dlog("video_config unchanged \(cfg.pixelWidth)x\(cfg.pixelHeight)@\(cfg.bitrate), skip restart")
+            return
+        }
+        sess.input.setDisplayFrame(d.frame)
+        sess.displayID = d.id
+        _ = sess.channel.sendJSON(["t": "video", "w": cfg.pixelWidth, "h": cfg.pixelHeight, "fps": cfg.fps])
+        let old = sink.resetStream()
+        if old >= 0 { close(old) }
+        dlog("video_config \(cfg.pixelWidth)x\(cfg.pixelHeight)@\(cfg.bitrate) q=\(quality)")
+        capture.start(config: cfg) { [weak self] err in
+            if let err = err {
+                self?.sendControl(["t": "error", "msg": "切换画面失败：\(err.localizedDescription)"])
+            }
+        }
+    }
+
+    // MARK: - Video channel
+
+    private func handleVideo(fd: Int32) {
+        guard let hdr = SocketUtil.readExact(fd: fd, n: 36), hdr.prefix(4) == Data("MCV1".utf8) else {
+            close(fd)
+            return
+        }
+        let token = hdr.subdata(in: 4..<36)
+        stateLock.lock()
+        let s = session
+        stateLock.unlock()
+        guard let s = s, token == s.token else {
+            dlog("video reject token mismatch / session nil (session=\(s != nil))")
+            close(fd)
+            return
+        }
+        dlog("video attach")
+        SocketUtil.setSendBuffer(fd: fd, size: 2 * 1024 * 1024)
+        // 每条视频连接派生独立密钥，计数器从 0 开始也不会与旧连接重复 nonce
+        let connSalt = randomBytes(16)
+        guard SocketUtil.writeAll(fd: fd, data: connSalt) else {
+            close(fd)
+            return
+        }
+        let connKey = deriveKey(ikm: s.videoKey, salt: connSalt, info: "video-conn")
+        let old = sink.attach(fd: fd, key: connKey)
+        if old >= 0 && old != fd { close(old) }
+    }
+
+    // MARK: - Audio channel（双向：Mac 系统声音 → 客户端；客户端麦克风 → Mac 播放）
+
+    private func handleAudio(fd: Int32) {
+        defer { close(fd) }
+        guard let hdr = SocketUtil.readExact(fd: fd, n: 36), hdr.prefix(4) == Data("MCA1".utf8) else { return }
+        let token = hdr.subdata(in: 4..<36)
+        stateLock.lock()
+        let s = session
+        stateLock.unlock()
+        guard let s = s, token == s.token else { return }
+        let connSalt = randomBytes(16)
+        guard SocketUtil.writeAll(fd: fd, data: connSalt) else { return }
+        let h2c = deriveKey(ikm: s.audioSendKey, salt: connSalt, info: "audio-h2c-conn")
+        let c2h = deriveKey(ikm: s.audioRecvKey, salt: connSalt, info: "audio-c2h-conn")
+        let ch = SecureChannel(fd: fd, sendKey: h2c, recvKey: c2h)
+        s.addAuxFD(fd)
+        defer {
+            s.removeAuxFD(fd)
+            let old = audioSink.detach(fd: fd)
+            if old >= 0 { close(old) }
+        }
+        let old = audioSink.attach(fd: fd, key: h2c)
+        if old >= 0 && old != fd { close(old) }
+        dlog("audio attach")
+        while let pcm = ch.recvPlain() {
+            if pcm.isEmpty { continue }
+            micPlayer.play(pcm: pcm)
+        }
+        dlog("audio detach")
+    }
+
+    // MARK: - File channel
+
+    private func sendJ(_ ch: SecureChannel, _ obj: [String: Any]) -> Bool {
+        guard let d = try? JSONSerialization.data(withJSONObject: obj) else { return false }
+        var p = Data([0x4A])
+        p.append(d)
+        return ch.sendPlain(p)
+    }
+
+    private func sendD(_ ch: SecureChannel, _ data: Data) -> Bool {
+        var p = Data([0x44])
+        p.reserveCapacity(1 + data.count)
+        p.append(data)
+        return ch.sendPlain(p)
+    }
+
+    private func sendChunks(_ ch: SecureChannel, _ data: Data) -> Bool {
+        var off = 0
+        let size = 256 * 1024
+        while off < data.count {
+            let end = min(off + size, data.count)
+            if !sendD(ch, data.subdata(in: off..<end)) { return false }
+            off = end
+        }
+        return true
+    }
+
+    private func handleFiles(fd: Int32) {
+        defer { close(fd) }
+        guard let hdr = SocketUtil.readExact(fd: fd, n: 36), hdr.prefix(4) == Data("MCF1".utf8) else { return }
+        let token = hdr.subdata(in: 4..<36)
+        stateLock.lock()
+        let s = session
+        stateLock.unlock()
+        guard let s = s, token == s.token else { return }
+        let connSalt = randomBytes(16)
+        guard SocketUtil.writeAll(fd: fd, data: connSalt) else { return }
+        let h2f = deriveKey(ikm: s.h2fKey, salt: connSalt, info: "file-h2c-conn")
+        let c2f = deriveKey(ikm: s.c2fKey, salt: connSalt, info: "file-c2h-conn")
+        let ch = SecureChannel(fd: fd, sendKey: h2f, recvKey: c2f)
+        s.addAuxFD(fd)
+        defer { s.removeAuxFD(fd) }
+        while let plain = ch.recvPlain() {
+            guard let first = plain.first else { break }
+            if first == 0x4A {
+                guard let obj = (try? JSONSerialization.jsonObject(with: Data(plain.dropFirst()))) as? [String: Any], let op = obj["op"] as? String else { continue }
+                switch op {
+                case "get":
+                    if let id = obj["id"] as? String { handleDownload(channel: ch, offerID: id) }
+                case "upload_begin":
+                    handleUpload(channel: ch, begin: obj)
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func handleDownload(channel: SecureChannel, offerID: String) {
+        guard let offer = clipboard.offers.get(offerID) else {
+            _ = sendJ(channel, ["op": "error", "id": offerID, "msg": "文件已过期，请重新复制"])
+            return
+        }
+        if !sendJ(channel, ["op": "bundle_begin", "id": offerID, "kind": offer.kind]) { return }
+        if offer.kind == "image" {
+            guard let url = offer.paths.first, let data = try? Data(contentsOf: url) else {
+                _ = sendJ(channel, ["op": "bundle_end"])
+                return
+            }
+            let name = "clipboard-\(Int(Date().timeIntervalSince1970 * 1000)).png"
+            if !sendJ(channel, ["op": "entry", "path": name, "size": data.count]) { return }
+            if !sendChunks(channel, data) { return }
+            if !sendJ(channel, ["op": "entry_end"]) { return }
+            _ = sendJ(channel, ["op": "bundle_end"])
+            return
+        }
+        let files = collectFiles(roots: offer.paths)
+        for f in files {
+            guard let fh = try? FileHandle(forReadingFrom: f.url) else {
+                _ = sendJ(channel, ["op": "entry_error", "path": f.rel, "msg": "无法读取"])
+                continue
+            }
+            defer { try? fh.close() }
+            guard sendJ(channel, ["op": "entry", "path": f.rel, "size": f.size]) else { return }
+            while true {
+                do {
+                    guard let c = try fh.read(upToCount: 256 * 1024), !c.isEmpty else { break }
+                    if !sendD(channel, c) { return }
+                } catch {
+                    break
+                }
+            }
+            if !sendJ(channel, ["op": "entry_end"]) { return }
+        }
+        _ = sendJ(channel, ["op": "bundle_end"])
+    }
+
+    private func sanitizeRelPath(_ rel: String) -> String? {
+        let parts = rel.replacingOccurrences(of: "\\", with: "/").split(separator: "/").map(String.init)
+        var clean: [String] = []
+        for p in parts {
+            if p.isEmpty || p == "." { continue }
+            if p == ".." { return nil }
+            if p.utf8.count > 240 { return nil }
+            clean.append(p)
+        }
+        if clean.isEmpty { return nil }
+        let joined = clean.joined(separator: "/")
+        if joined.utf8.count > 900 { return nil }
+        return joined
+    }
+
+    private func handleUpload(channel: SecureChannel, begin: [String: Any]) {
+        let kind = begin["kind"] as? String ?? "files"
+        let destDir = clipboard.uploadsDir.appendingPathComponent(UUID().uuidString)
+        do {
+            try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        } catch {
+            _ = sendJ(channel, ["op": "upload_ack", "ok": false, "msg": "无法创建目录"])
+            return
+        }
+        var fileURLs: [URL] = []
+        var failed: String? = nil
+
+        uploadLoop: while true {
+            guard let plain = channel.recvPlain(), let first = plain.first else {
+                failed = "连接中断"
+                break
+            }
+            if first == 0x44 { continue }
+            guard first == 0x4A,
+                  let obj = (try? JSONSerialization.jsonObject(with: Data(plain.dropFirst()))) as? [String: Any],
+                  let op = obj["op"] as? String else { continue }
+            switch op {
+            case "entry":
+                let rel = obj["path"] as? String ?? "file"
+                guard let relPath = sanitizeRelPath(rel) else {
+                    failed = "非法文件名"
+                    continue
+                }
+                let outURL = destDir.appendingPathComponent(relPath)
+                let parent = outURL.deletingLastPathComponent()
+                try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+                guard FileManager.default.createFile(atPath: outURL.path, contents: nil) else {
+                    failed = "无法写入文件"
+                    continue
+                }
+                let fh: FileHandle
+                do {
+                    fh = try FileHandle(forWritingTo: outURL)
+                } catch {
+                    failed = "无法写入文件"
+                    continue
+                }
+                entryLoop: while true {
+                    guard let p2 = channel.recvPlain(), let f2 = p2.first else {
+                        failed = "连接中断"
+                        try? fh.close()
+                        break uploadLoop
+                    }
+                    if f2 == 0x44 {
+                        do {
+                            try fh.write(contentsOf: p2.dropFirst())
+                        } catch {
+                            failed = "写入失败"
+                            try? fh.close()
+                            break uploadLoop
+                        }
+                    } else if f2 == 0x4A {
+                        if let o2 = (try? JSONSerialization.jsonObject(with: Data(p2.dropFirst()))) as? [String: Any],
+                           (o2["op"] as? String) == "entry_end" {
+                            break entryLoop
+                        }
+                    }
+                }
+                try? fh.close()
+                fileURLs.append(outURL)
+            case "upload_end":
+                break uploadLoop
+            default:
+                break
+            }
+        }
+
+        if let failed = failed {
+            _ = sendJ(channel, ["op": "upload_ack", "ok": false, "msg": failed])
+            return
+        }
+        if kind == "image" {
+            guard let imgURL = fileURLs.first, let png = try? Data(contentsOf: imgURL), !png.isEmpty else {
+                _ = sendJ(channel, ["op": "upload_ack", "ok": false, "msg": "图片为空"])
+                return
+            }
+            clipboard.applyRemoteImage(pngData: png)
+        } else {
+            var tops: [URL] = []
+            var seen = Set<String>()
+            let prefix = destDir.path + "/"
+            for u in fileURLs {
+                let rel = u.path.hasPrefix(prefix) ? String(u.path.dropFirst(prefix.count)) : u.lastPathComponent
+                let top = rel.split(separator: "/").first.map(String.init) ?? rel
+                if seen.insert(top).inserted {
+                    tops.append(destDir.appendingPathComponent(top))
+                }
+            }
+            clipboard.applyRemoteFiles(tops)
+        }
+        _ = sendJ(channel, ["op": "upload_ack", "ok": true, "count": fileURLs.count])
+    }
+}

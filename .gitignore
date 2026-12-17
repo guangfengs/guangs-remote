@@ -1,0 +1,20 @@
+# 本机签名证书与私钥（不要提交）
+signing/
+*.p12
+*.pem
+
+# Python 虚拟环境与缓存
+client/.venv/
+__pycache__/
+*.pyc
+
+# 编译产物与日志
+host/build/
+build/
+dist/
+*.key
+.DS_Store
+
+# 发布包
+guangs-remote-release.zip
+MCodeRemote-release.zip

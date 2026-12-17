@@ -82,6 +82,7 @@ final class ClipboardManager {
     var onChange: (([String: Any]) -> Void)?
     private var lastChangeCount = NSPasteboard.general.changeCount
     private var timer: Timer?
+    private var cleanupTimer: Timer?
     let cacheDir: URL
     let uploadsDir: URL
 
@@ -116,6 +117,12 @@ final class ClipboardManager {
             }
             RunLoop.main.add(t, forMode: .common)
             self.timer = t
+            // 运行期间每 6 小时清理一次 3 天前的剪贴板缓存，避免长时间运行持续增长
+            let ct = Timer(timeInterval: 6 * 3600, repeats: true) { [weak self] _ in
+                DispatchQueue.global(qos: .utility).async { self?.cleanupOldCache() }
+            }
+            RunLoop.main.add(ct, forMode: .common)
+            self.cleanupTimer = ct
         }
     }
 

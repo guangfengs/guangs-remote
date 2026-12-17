@@ -86,31 +86,32 @@ final class DeviceStore {
     }
 }
 
-// MARK: - 6 位配对码提示面板（主线程显示，控制线程轮询状态）
+// MARK: - SAS 数字比对确认面板（主线程显示，控制线程轮询状态）
+// 双方各自根据握手会话密钥算出 6 位数字；只有两端都点了确认才完成配对。
 
-final class PairingPrompt {
-    let code: String
+final class PairingPrompt: NSObject, NSWindowDelegate {
+    let sas: String
     let clientName: String
     let ip: String
     let deadline: Date
     private let lock = NSLock()
-    private var attemptsLeft = 3
     private var cancelled = false
+    private var allowed = false
     private var panel: NSPanel?
-    private var codeLabel: NSTextField?
 
-    init(code: String, clientName: String, ip: String, timeout: TimeInterval = 120) {
-        self.code = code
+    init(sas: String, clientName: String, ip: String, timeout: TimeInterval = 120) {
+        self.sas = sas
         self.clientName = clientName
         self.ip = ip
         self.deadline = Date().addingTimeInterval(timeout)
+        super.init()
     }
 
     func show() {
         DispatchQueue.main.async { [self] in
             NSApp.activate(ignoringOtherApps: true)
             let p = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 460, height: 270),
+                contentRect: NSRect(x: 0, y: 0, width: 460, height: 300),
                 styleMask: [.titled, .closable, .nonactivatingPanel, .utilityWindow],
                 backing: .buffered,
                 defer: false
@@ -120,37 +121,47 @@ final class PairingPrompt {
             p.isFloatingPanel = true
             p.hidesOnDeactivate = false
             p.isReleasedWhenClosed = false
+            p.delegate = self
             p.center()
 
-            let v = NSView(frame: NSRect(x: 0, y: 0, width: 460, height: 270))
+            let v = NSView(frame: NSRect(x: 0, y: 0, width: 460, height: 300))
             let l1 = NSTextField(labelWithString: "来自 \(ip) 的设备“\(clientName)”请求连接")
-            l1.frame = NSRect(x: 24, y: 214, width: 412, height: 22)
+            l1.frame = NSRect(x: 24, y: 250, width: 412, height: 22)
             l1.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
-            let l2 = NSTextField(labelWithString: "请在 Windows 客户端输入下面的 6 位配对码（2 分钟内有效）：")
-            l2.frame = NSRect(x: 24, y: 188, width: 412, height: 20)
+            let l2 = NSTextField(labelWithString: "请核对 Windows 客户端显示的 6 位数字与下方一致；不一致或不是你本人发起的连接，请点「拒绝连接」")
+            l2.frame = NSRect(x: 24, y: 200, width: 412, height: 44)
             l2.font = NSFont.systemFont(ofSize: 12)
             l2.textColor = .secondaryLabelColor
-            let lc = NSTextField(labelWithString: code)
-            lc.frame = NSRect(x: 24, y: 96, width: 412, height: 76)
-            lc.font = NSFont.monospacedDigitSystemFont(ofSize: 54, weight: .bold)
-            lc.alignment = .center
-            lc.isSelectable = true
-            let tip = NSTextField(labelWithString: "这是你本人正在发起的连接才输入；否则请点「拒绝连接」")
-            tip.frame = NSRect(x: 24, y: 66, width: 412, height: 18)
+            l2.maximumNumberOfLines = 2
+            l2.lineBreakMode = .byWordWrapping
+            let ls = NSTextField(labelWithString: sas)
+            ls.frame = NSRect(x: 24, y: 108, width: 412, height: 84)
+            ls.font = NSFont.monospacedDigitSystemFont(ofSize: 56, weight: .bold)
+            ls.alignment = .center
+            ls.isSelectable = true
+            let tip = NSTextField(labelWithString: "这串数字由本次加密握手派生，不在网络上传输；两端一致才说明连接未被中间人篡改")
+            tip.frame = NSRect(x: 24, y: 70, width: 412, height: 32)
             tip.font = NSFont.systemFont(ofSize: 11)
             tip.textColor = .secondaryLabelColor
             tip.alignment = .center
-            let btn = NSButton(title: "拒绝连接", target: self, action: #selector(rejectTapped))
-            btn.frame = NSRect(x: 170, y: 20, width: 120, height: 32)
-            btn.bezelStyle = .rounded
+            tip.maximumNumberOfLines = 2
+            tip.lineBreakMode = .byWordWrapping
+            let reject = NSButton(title: "拒绝连接", target: self, action: #selector(rejectTapped))
+            reject.frame = NSRect(x: 106, y: 22, width: 120, height: 32)
+            reject.bezelStyle = .rounded
+            reject.keyEquivalent = "\u{1b}"
+            // 不把「允许连接」设为回车默认按钮，避免误按回车直接放行
+            let allow = NSButton(title: "允许连接", target: self, action: #selector(allowTapped))
+            allow.frame = NSRect(x: 234, y: 22, width: 120, height: 32)
+            allow.bezelStyle = .rounded
             v.addSubview(l1)
             v.addSubview(l2)
-            v.addSubview(lc)
+            v.addSubview(ls)
             v.addSubview(tip)
-            v.addSubview(btn)
+            v.addSubview(reject)
+            v.addSubview(allow)
             p.contentView = v
             self.panel = p
-            self.codeLabel = lc
             p.makeKeyAndOrderFront(nil)
         }
     }
@@ -160,17 +171,7 @@ final class PairingPrompt {
             panel?.orderOut(nil)
             panel?.close()
             panel = nil
-            codeLabel = nil
         }
-    }
-
-    /// 记录一次输错，返回剩余次数
-    func wrongAttempt() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        attemptsLeft -= 1
-        NSSound.beep()
-        return attemptsLeft
     }
 
     func isCancelled() -> Bool {
@@ -179,11 +180,30 @@ final class PairingPrompt {
         return cancelled
     }
 
+    func isAllowed() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return allowed
+    }
+
     func isExpired() -> Bool {
         Date() > deadline
     }
 
+    @objc func allowTapped() {
+        lock.lock()
+        allowed = true
+        lock.unlock()
+    }
+
     @objc func rejectTapped() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    // 点窗口关闭按钮等同于拒绝，避免连接一直等到超时
+    func windowWillClose(_ notification: Notification) {
         lock.lock()
         cancelled = true
         lock.unlock()

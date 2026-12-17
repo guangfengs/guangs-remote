@@ -187,13 +187,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let approveItem = NSMenuItem(title: "每次连接需确认（新设备输入 6 位配对码）", action: #selector(toggleApprove(_:)), keyEquivalent: "")
+        let approveItem = NSMenuItem(title: "每次连接需确认（新设备需两端核对数字）", action: #selector(toggleApprove(_:)), keyEquivalent: "")
         approveItem.target = self
         approveItem.state = server.autoApprove ? .off : .on
         menu.addItem(approveItem)
 
         let n = server.pairedDeviceCount()
-        addInfo(menu, "已配对设备：\(n) 台（已配对设备再次连接免配对码）")
+        addInfo(menu, "已配对设备：\(n) 台（已配对设备再次连接免确认）")
         let clearItem = NSMenuItem(title: "清除所有已配对设备…", action: #selector(clearPaired(_:)), keyEquivalent: "")
         clearItem.target = self
         clearItem.isEnabled = n > 0
@@ -272,7 +272,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func clearPaired(_ sender: NSMenuItem) {
         let alert = NSAlert()
         alert.messageText = "清除所有已配对设备？"
-        alert.informativeText = "清除后，Windows 电脑再次连接时需要重新输入 6 位配对码。"
+        alert.informativeText = "清除后，Windows 电脑再次连接时需要重新核对配对数字。"
         alert.addButton(withTitle: "清除")
         alert.addButton(withTitle: "取消")
         alert.alertStyle = .warning

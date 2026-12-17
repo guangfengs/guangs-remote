@@ -97,7 +97,9 @@ final class ShareStore {
         var savedPath: String? = nil
         var savedName: String? = nil
         if direction == "in" {
-            let base = "\(Self.stamp(ts))-\(id.prefix(8)).txt"
+            // 文件名不使用对端传来的 id，避免未校验输入参与路径拼接
+            let ownTag = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8))
+            let base = "\(Self.stamp(ts))-\(ownTag).txt"
             let url = Self.uniqueURL(in: textsDir, name: base)
             do {
                 try text.write(to: url, atomically: true, encoding: .utf8)

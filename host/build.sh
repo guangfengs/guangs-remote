@@ -23,9 +23,18 @@ find_identity() {
 IDENTITY="$(find_identity)"
 if [ -z "$IDENTITY" ] && [ -f signing/mcr.p12 ]; then
   echo "[build] importing fixed signing identity..."
-  security import signing/mcr.p12 -k "$KEYCHAIN" -P mcrpass -T /usr/bin/codesign -A >/dev/null 2>&1 || true
-  security add-trusted-cert -r trustRoot -k "$KEYCHAIN" signing/mcr-cert.pem >/dev/null 2>&1 || true
-  IDENTITY="$(find_identity)"
+  # 密码不入库：优先环境变量 MCR_P12_PASS，其次本地被忽略的 signing/p12.pass，最后交互输入
+  P12_PASS="${MCR_P12_PASS:-}"
+  if [ -z "$P12_PASS" ] && [ -f signing/p12.pass ]; then P12_PASS="$(cat signing/p12.pass)"; fi
+  if [ -z "$P12_PASS" ] && [ -t 0 ]; then read -r -s -p "signing/mcr.p12 密码: " P12_PASS; echo; fi
+  if [ -n "$P12_PASS" ]; then
+    security import signing/mcr.p12 -k "$KEYCHAIN" -P "$P12_PASS" -T /usr/bin/codesign -A >/dev/null 2>&1 || true
+    unset P12_PASS
+    security add-trusted-cert -r trustRoot -k "$KEYCHAIN" signing/mcr-cert.pem >/dev/null 2>&1 || true
+    IDENTITY="$(find_identity)"
+  else
+    echo "[build] WARNING: 未提供 signing/mcr.p12 密码（MCR_P12_PASS / signing/p12.pass），跳过固定签名导入"
+  fi
 fi
 sign_app() {
   local target="$1"

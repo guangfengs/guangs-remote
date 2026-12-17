@@ -282,6 +282,14 @@ func deriveKey(ikm: Data, salt: Data, info: String) -> Data {
     return key.withUnsafeBytes { Data($0) }
 }
 
+// 由本次握手的会话密钥派生的 6 位短认证数字（SAS），与客户端 pair_sas 完全一致
+func pairSAS(sessionBytes: Data, salt: Data) -> String {
+    let raw = deriveKey(ikm: sessionBytes, salt: salt, info: "pair-sas")
+    var n: UInt32 = 0
+    for b in raw.prefix(4) { n = (n << 8) | UInt32(b) }
+    return String(format: "%06d", Int(n % 1_000_000))
+}
+
 // MARK: - Encrypted framed channel (ChaCha20-Poly1305, counter nonces)
 
 final class SecureChannel {

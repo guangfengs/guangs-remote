@@ -19,7 +19,9 @@ final class Session {
     let clientName: String
     let clientDeviceId: String?
     let peerIP: String
-    let token: Data
+    let videoAuthKey: Data
+    let audioAuthKey: Data
+    let fileAuthKey: Data
     let sessionBytes: Data
     let salt: Data
     let videoKey: Data
@@ -34,12 +36,14 @@ final class Session {
     private let auxLock = NSLock()
     private var auxFDs: Set<Int32> = []
 
-    init(channel: SecureChannel, clientName: String, clientDeviceId: String?, peerIP: String, token: Data, sessionBytes: Data, salt: Data, videoKey: Data, h2fKey: Data, c2fKey: Data, audioSendKey: Data, audioRecvKey: Data, displays: [DisplayInfo], displayID: CGDirectDisplayID) {
+    init(channel: SecureChannel, clientName: String, clientDeviceId: String?, peerIP: String, videoAuthKey: Data, audioAuthKey: Data, fileAuthKey: Data, sessionBytes: Data, salt: Data, videoKey: Data, h2fKey: Data, c2fKey: Data, audioSendKey: Data, audioRecvKey: Data, displays: [DisplayInfo], displayID: CGDirectDisplayID) {
         self.channel = channel
         self.clientName = clientName
         self.clientDeviceId = clientDeviceId
         self.peerIP = peerIP
-        self.token = token
+        self.videoAuthKey = videoAuthKey
+        self.audioAuthKey = audioAuthKey
+        self.fileAuthKey = fileAuthKey
         self.sessionBytes = sessionBytes
         self.salt = salt
         self.videoKey = videoKey
@@ -94,6 +98,9 @@ final class HostServer {
     private var listenFDs: [Int32] = []
     private var started = false
     private var sleepAssertions: [IOPMAssertionID] = []
+    // 同一时刻只允许一个配对弹窗；同一 IP 配对结束后的短暂冷却，避免连接洪泛刷屏
+    private var pairingActive = false
+    private var pairCooldownUntil: [String: Date] = [:]
 
     init(sink: VideoSink, audioSink: AudioSink, capture: CaptureEngine, clipboard: ClipboardManager, micPlayer: MicPlayer, deviceStore: DeviceStore, portBase: UInt16) {
         self.sink = sink
@@ -425,8 +432,13 @@ final class HostServer {
     // 认证：
     // 1) 关闭「每次连接需确认」→ 直接放行
     // 2) 已配对设备：hello 里带 HMAC(secret, clientNonce||hostNonce) 证明，直接放行（双向验证）
-    // 3) 新设备：显示 6 位配对码，客户端输入正确后配对并下发 secret
-    private func authenticate(channel: SecureChannel, fd: Int32, helloObj: [String: Any], clientName cleanName: String, ip: String, nonces: Data) -> AuthResult {
+    // 3) 新设备：两端各自由握手密钥派生 6 位 SAS 数字并比对，双端确认后配对并下发 secret
+    private func authenticate(channel: SecureChannel, fd: Int32, helloObj: [String: Any], clientName cleanName: String, ip: String, sessionBytes: Data, nonces: Data) -> AuthResult {
+        // 协议 v3 起配对改为 SAS 比对、辅助通道改为挑战应答，旧客户端不再兼容
+        if (helloObj["version"] as? Int ?? 0) < 3 {
+            dlog("auth: client protocol version too old")
+            return .fail(reason: "version")
+        }
         let clientName = cleanName
         let devHex = (helloObj["device"] as? String) ?? ""
         let proof = (helloObj["proof"] as? String) ?? ""
@@ -446,33 +458,53 @@ final class HostServer {
             dlog("auth: proof mismatch for device \(devHex)")
         }
 
-        let code = String(format: "%06d", Int.random(in: 0..<1_000_000))
-        let prompt = PairingPrompt(code: code, clientName: clientName, ip: ip)
+        stateLock.lock()
+        if pairingActive || (pairCooldownUntil[ip] ?? .distantPast) > Date() {
+            stateLock.unlock()
+            return .fail(reason: "pair-busy")
+        }
+        pairingActive = true
+        stateLock.unlock()
+        defer {
+            stateLock.lock()
+            pairingActive = false
+            let now = Date()
+            pairCooldownUntil = pairCooldownUntil.filter { $0.value > now }
+            pairCooldownUntil[ip] = now.addingTimeInterval(3)
+            stateLock.unlock()
+        }
+
+        let sas = pairSAS(sessionBytes: sessionBytes, salt: nonces)
+        let prompt = PairingPrompt(sas: sas, clientName: clientName, ip: ip)
         prompt.show()
-        dlog("auth: pairing required client=\(cleanName) ip=\(ip) dev=\(devHex) code=\(code)")
+        // 默认日志不记录 SAS；自动化测试显式设 MCR_TEST_PAIR_CODE_LOG=1 才输出（仍需 MCR_DEBUG=1）
+        if ProcessInfo.processInfo.environment["MCR_TEST_PAIR_CODE_LOG"] == "1" {
+            dlog("auth: pairing required client=\(cleanName) ip=\(ip) dev=\(devHex) sas=\(sas)")
+        } else {
+            dlog("auth: pairing required client=\(cleanName) ip=\(ip) dev=\(devHex)")
+        }
         defer { prompt.close() }
-        guard channel.sendJSON(["t": "pair", "need": true]) else { return .fail(reason: "denied") }
+        // 仅自动化测试用：跳过本机人工点「允许连接」，仍要求客户端发 pair_confirm
+        let autoAllow = ProcessInfo.processInfo.environment["MCR_TEST_AUTO_ALLOW_PAIRING"] == "1"
+        guard channel.sendJSON(["t": "pair", "need": true, "v": 3]) else { return .fail(reason: "denied") }
+        var clientConfirmed = false
         while true {
             if prompt.isCancelled() { return .fail(reason: "denied") }
             if prompt.isExpired() { return .fail(reason: "pair-timeout") }
-            if !SocketUtil.waitReadable(fd: fd, timeoutMs: 400) { continue }
+            if clientConfirmed && (autoAllow || prompt.isAllowed()) {
+                let clientId = devHex.isEmpty ? hexEncode(randomBytes(8)) : devHex
+                let secret = randomBytes(32)
+                deviceStore.remember(clientId: clientId, name: clientName, secret: secret)
+                dlog("auth: pair ok clientId=\(clientId)")
+                DispatchQueue.main.async { self.onStateChange?() }
+                return .ok(secret: secret, clientId: clientId, paired: true)
+            }
+            if !SocketUtil.waitReadable(fd: fd, timeoutMs: 200) { continue }
             guard let data = channel.recvPlain() else { return .fail(reason: "denied") }
             guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let t = obj["t"] as? String else { continue }
             switch t {
-            case "pair_code":
-                let given = ((obj["code"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if given == code {
-                    let clientId = devHex.isEmpty ? hexEncode(randomBytes(8)) : devHex
-                    let secret = randomBytes(32)
-                    deviceStore.remember(clientId: clientId, name: clientName, secret: secret)
-                    dlog("auth: pair ok clientId=\(clientId)")
-                    DispatchQueue.main.async { self.onStateChange?() }
-                    return .ok(secret: secret, clientId: clientId, paired: true)
-                }
-                let left = prompt.wrongAttempt()
-                dlog("auth: wrong code left=\(left)")
-                if left <= 0 { return .fail(reason: "pair-failed") }
-                _ = channel.sendJSON(["t": "pair", "need": true, "wrong": true, "left": left])
+            case "pair_confirm":
+                clientConfirmed = true
             case "pair_cancel", "bye":
                 return .fail(reason: "denied")
             default:
@@ -523,7 +555,7 @@ final class HostServer {
             return
         }
 
-        let auth = authenticate(channel: channel, fd: fd, helloObj: helloObj, clientName: cleanName, ip: ip, nonces: salt)
+        let auth = authenticate(channel: channel, fd: fd, helloObj: helloObj, clientName: cleanName, ip: ip, sessionBytes: sessionBytes, nonces: salt)
         let secret: Data?
         let clientDeviceId: String?
         let paired: Bool
@@ -569,14 +601,17 @@ final class HostServer {
             fitH = (fitArr[1] as? NSNumber)?.intValue
         }
         let cfg = makeConfig(for: chosen, quality: quality, fitW: fitW, fitH: fitH)
-        let token = randomBytes(32)
         let videoKey = deriveKey(ikm: sessionBytes, salt: salt, info: "video-h2c")
         let h2fKey = deriveKey(ikm: sessionBytes, salt: salt, info: "file-h2c")
         let c2fKey = deriveKey(ikm: sessionBytes, salt: salt, info: "file-c2h")
         let audioSendKey = deriveKey(ikm: sessionBytes, salt: salt, info: "audio-h2c")
         let audioRecvKey = deriveKey(ikm: sessionBytes, salt: salt, info: "audio-c2h")
+        // 辅助通道挑战应答密钥：每个会话独立派生，不再下发可重放的明文 token
+        let videoAuthKey = deriveKey(ikm: sessionBytes, salt: salt, info: "video-auth")
+        let audioAuthKey = deriveKey(ikm: sessionBytes, salt: salt, info: "audio-auth")
+        let fileAuthKey = deriveKey(ikm: sessionBytes, salt: salt, info: "file-auth")
 
-        let sess = Session(channel: channel, clientName: cleanName, clientDeviceId: clientDeviceId, peerIP: ip, token: token, sessionBytes: sessionBytes, salt: salt, videoKey: videoKey, h2fKey: h2fKey, c2fKey: c2fKey, audioSendKey: audioSendKey, audioRecvKey: audioRecvKey, displays: displaysCopy, displayID: chosen.id)
+        let sess = Session(channel: channel, clientName: cleanName, clientDeviceId: clientDeviceId, peerIP: ip, videoAuthKey: videoAuthKey, audioAuthKey: audioAuthKey, fileAuthKey: fileAuthKey, sessionBytes: sessionBytes, salt: salt, videoKey: videoKey, h2fKey: h2fKey, c2fKey: c2fKey, audioSendKey: audioSendKey, audioRecvKey: audioRecvKey, displays: displaysCopy, displayID: chosen.id)
         sess.input.setDisplayFrame(chosen.frame)
         if let km = helloObj["keymap"] {
             sess.input.setKeyMap(km)
@@ -590,7 +625,6 @@ final class HostServer {
         var welcome: [String: Any] = [
             "t": "welcome",
             "ok": true,
-            "token": hexEncode(token),
             "displays": displaysJSON,
             "video": ["w": cfg.pixelWidth, "h": cfg.pixelHeight, "fps": cfg.fps],
             "clipboard": clipboard.enabled,
@@ -758,30 +792,77 @@ final class HostServer {
         }
     }
 
+    // MARK: - Aux channel auth
+
+    private func isCurrentSession(_ s: Session) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return session === s
+    }
+
+    /// 带总时限的定长读取：即使对端只发了半截数据也不会无限阻塞线程。
+    private func readExactTimed(fd: Int32, n: Int, timeoutMs: Int32) -> Data? {
+        if n <= 0 { return Data() }
+        var out = Data(count: n)
+        var got = 0
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+        let ok: Bool = out.withUnsafeMutableBytes { (buf: UnsafeMutableRawBufferPointer) -> Bool in
+            guard let base = buf.baseAddress else { return false }
+            while got < n {
+                let remain = Int(deadline.timeIntervalSinceNow * 1000)
+                if remain <= 0 { return false }
+                if !SocketUtil.waitReadable(fd: fd, timeoutMs: Int32(min(remain, 200))) { continue }
+                let r = recv(fd, base + got, n - got, 0)
+                if r > 0 {
+                    got += r
+                } else if r == 0 {
+                    return false
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        return ok ? out : nil
+    }
+
+    /// 辅助通道挑战应答：客户端 magic+clientNonce(16) → 被控端 connSalt(16) →
+    /// 客户端 HMAC(authKey, magic+clientNonce+connSalt) → 被控端校验后回 HMAC(authKey, magic+connSalt+clientNonce)。
+    /// 成功返回 connSalt；任何一步失败返回 nil（调用方负责关闭 fd）。
+    private func auxHandshake(fd: Int32, magic: Data, authKey: Data) -> Data? {
+        guard let hdr = readExactTimed(fd: fd, n: 20, timeoutMs: 5000), hdr.prefix(4) == magic else { return nil }
+        let clientNonce = hdr.subdata(in: 4..<20)
+        let connSalt = randomBytes(16)
+        guard SocketUtil.writeAll(fd: fd, data: connSalt) else { return nil }
+        guard let clientMac = readExactTimed(fd: fd, n: 32, timeoutMs: 5000) else { return nil }
+        let expectClient = hmacSHA256(key: authKey, data: magic + clientNonce + connSalt)
+        guard constantTimeEquals(clientMac, expectClient) else { return nil }
+        let hostMac = hmacSHA256(key: authKey, data: magic + connSalt + clientNonce)
+        guard SocketUtil.writeAll(fd: fd, data: hostMac) else { return nil }
+        return connSalt
+    }
+
     // MARK: - Video channel
 
     private func handleVideo(fd: Int32) {
-        guard let hdr = SocketUtil.readExact(fd: fd, n: 36), hdr.prefix(4) == Data("MCV1".utf8) else {
-            close(fd)
-            return
-        }
-        let token = hdr.subdata(in: 4..<36)
         stateLock.lock()
         let s = session
         stateLock.unlock()
-        guard let s = s, token == s.token else {
-            dlog("video reject token mismatch / session nil (session=\(s != nil))")
+        guard let s = s else {
+            dlog("video reject: no active session")
+            close(fd)
+            return
+        }
+        // 每条视频连接派生独立密钥，计数器从 0 开始也不会与旧连接重复 nonce
+        guard let connSalt = auxHandshake(fd: fd, magic: Data("MCV1".utf8), authKey: s.videoAuthKey), isCurrentSession(s) else {
+            dlog("video reject: aux handshake failed or session changed")
             close(fd)
             return
         }
         dlog("video attach")
         SocketUtil.setSendBuffer(fd: fd, size: 2 * 1024 * 1024)
-        // 每条视频连接派生独立密钥，计数器从 0 开始也不会与旧连接重复 nonce
-        let connSalt = randomBytes(16)
-        guard SocketUtil.writeAll(fd: fd, data: connSalt) else {
-            close(fd)
-            return
-        }
         let connKey = deriveKey(ikm: s.videoKey, salt: connSalt, info: "video-conn")
         let old = sink.attach(fd: fd, key: connKey)
         if old >= 0 && old != fd { close(old) }
@@ -791,14 +872,11 @@ final class HostServer {
 
     private func handleAudio(fd: Int32) {
         defer { close(fd) }
-        guard let hdr = SocketUtil.readExact(fd: fd, n: 36), hdr.prefix(4) == Data("MCA1".utf8) else { return }
-        let token = hdr.subdata(in: 4..<36)
         stateLock.lock()
         let s = session
         stateLock.unlock()
-        guard let s = s, token == s.token else { return }
-        let connSalt = randomBytes(16)
-        guard SocketUtil.writeAll(fd: fd, data: connSalt) else { return }
+        guard let s = s else { return }
+        guard let connSalt = auxHandshake(fd: fd, magic: Data("MCA1".utf8), authKey: s.audioAuthKey), isCurrentSession(s) else { return }
         let h2c = deriveKey(ikm: s.audioSendKey, salt: connSalt, info: "audio-h2c-conn")
         let c2h = deriveKey(ikm: s.audioRecvKey, salt: connSalt, info: "audio-c2h-conn")
         let ch = SecureChannel(fd: fd, sendKey: h2c, recvKey: c2h)
@@ -847,14 +925,11 @@ final class HostServer {
 
     private func handleFiles(fd: Int32) {
         defer { close(fd) }
-        guard let hdr = SocketUtil.readExact(fd: fd, n: 36), hdr.prefix(4) == Data("MCF1".utf8) else { return }
-        let token = hdr.subdata(in: 4..<36)
         stateLock.lock()
         let s = session
         stateLock.unlock()
-        guard let s = s, token == s.token else { return }
-        let connSalt = randomBytes(16)
-        guard SocketUtil.writeAll(fd: fd, data: connSalt) else { return }
+        guard let s = s else { return }
+        guard let connSalt = auxHandshake(fd: fd, magic: Data("MCF1".utf8), authKey: s.fileAuthKey), isCurrentSession(s) else { return }
         let h2f = deriveKey(ikm: s.h2fKey, salt: connSalt, info: "file-h2c-conn")
         let c2f = deriveKey(ikm: s.c2fKey, salt: connSalt, info: "file-c2h-conn")
         let ch = SecureChannel(fd: fd, sendKey: h2f, recvKey: c2f)
@@ -953,6 +1028,18 @@ final class HostServer {
         }
         var fileURLs: [URL] = []
         var failed: String? = nil
+        var uploadEnded = false
+        // 资源配额：防止已配对客户端（或异常上传）写满磁盘
+        let maxUploadBytes: Int64 = 4 * 1024 * 1024 * 1024
+        let maxUploadFiles = 5000
+        let reserveBytes: Int64 = 256 * 1024 * 1024
+        var totalDeclared: Int64 = 0
+        var totalWritten: Int64 = 0
+        var fileCount = 0
+        let freeAtStart: Int64? = {
+            let dir = isShare ? destDir : destDir.deletingLastPathComponent()
+            return (try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
+        }()
 
         uploadLoop: while true {
             guard let plain = channel.recvPlain(), let first = plain.first else {
@@ -970,7 +1057,24 @@ final class HostServer {
                     failed = "非法文件名"
                     continue
                 }
-                let declared = (obj["size"] as? NSNumber)?.intValue ?? -1
+                let declaredNum = obj["size"] as? NSNumber
+                let declared = declaredNum?.intValue ?? -1
+                let declaredDouble = declaredNum?.doubleValue ?? -1
+                fileCount += 1
+                if declaredNum == nil || declaredDouble.isNaN || declaredDouble < 0 || declaredDouble > Double(maxUploadBytes)
+                    || totalDeclared + Int64(declaredDouble) > maxUploadBytes {
+                    failed = "超过单次上传上限（最多 4GB）"
+                    break uploadLoop
+                }
+                if fileCount > maxUploadFiles {
+                    failed = "文件数量超过上限（最多 \(maxUploadFiles) 个）"
+                    break uploadLoop
+                }
+                if let free = freeAtStart, free - totalDeclared - Int64(declaredDouble) < reserveBytes {
+                    failed = "被控端磁盘空间不足"
+                    break uploadLoop
+                }
+                totalDeclared += Int64(declaredDouble)
                 let outURL: URL
                 if isShare {
                     let ns = relPath as NSString
@@ -1018,9 +1122,16 @@ final class HostServer {
                     }
                     if f2 == 0x44 {
                         let chunk = p2.dropFirst()
+                        if totalWritten + Int64(chunk.count) > maxUploadBytes {
+                            failed = "超过单次上传上限（最多 4GB）"
+                            try? fh.close()
+                            if isShare { try? FileManager.default.removeItem(at: writeURL) }
+                            break uploadLoop
+                        }
                         do {
                             try fh.write(contentsOf: chunk)
                             written += chunk.count
+                            totalWritten += Int64(chunk.count)
                         } catch {
                             failed = "写入失败"
                             try? fh.close()
@@ -1057,6 +1168,7 @@ final class HostServer {
                     fileURLs.append(outURL)
                 }
             case "upload_end":
+                uploadEnded = true
                 break uploadLoop
             default:
                 break
@@ -1064,6 +1176,20 @@ final class HostServer {
         }
 
         if let failed = failed {
+            // 先把客户端本次上传的剩余帧读掉再回复失败，避免直接断开导致客户端只看到「连接中断」收不到原因
+            if !uploadEnded {
+                var drained: Int64 = 0
+                drainLoop: while true {
+                    guard let plain = channel.recvPlain(), let first = plain.first else { break }
+                    drained += Int64(plain.count)
+                    if first == 0x4A,
+                       let o = (try? JSONSerialization.jsonObject(with: Data(plain.dropFirst()))) as? [String: Any],
+                       (o["op"] as? String) == "upload_end" {
+                        break drainLoop
+                    }
+                    if drained > maxUploadBytes + 64 * 1024 * 1024 { break drainLoop }
+                }
+            }
             _ = sendJ(channel, ["op": "upload_ack", "ok": false, "msg": failed])
             return
         }

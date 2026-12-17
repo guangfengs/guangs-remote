@@ -8,7 +8,7 @@ os.environ.setdefault("QT_LOGGING_RULES", "qt.qpa.fonts=false")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "client"))
 
-from PySide6.QtCore import QPoint, QPointF, Qt, QMimeData, QUrl, QBuffer, QIODevice, QEvent
+from PySide6.QtCore import QPoint, QPointF, Qt, QMimeData, QUrl, QBuffer, QIODevice, QEvent, QSettings
 from PySide6.QtGui import QGuiApplication, QImage, QColor, QWheelEvent, QInputMethodEvent, QKeySequence
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -17,6 +17,9 @@ from mcr_ui import STYLE, MainWindow
 
 HOST = os.environ.get("MCR_TEST_HOST", "127.0.0.1:47800")
 SHOT_DIR = os.environ.get("MCR_TEST_SHOT_DIR", "/tmp")
+
+# 隔离 QSettings：测试的开关（如剪贴板同步）不写入、也不读取用户正式设置
+SETTINGS_INI = os.path.join(tempfile.mkdtemp(prefix="mcr_smoke_settings_"), "settings.ini")
 
 app = QApplication(sys.argv)
 app.setOrganizationName("MCodeRemoteTest")
@@ -31,7 +34,7 @@ def pump(ms):
         time.sleep(0.01)
         app.processEvents()
 
-win = MainWindow()
+win = MainWindow(QSettings(SETTINGS_INI, QSettings.Format.IniFormat))
 win.resize(1280, 820)
 win.show()
 pump(200)

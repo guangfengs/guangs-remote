@@ -158,9 +158,9 @@ def main():
     app.setOrganizationName("MCodeRemoteTest")
     app.setApplicationName("client")
     app.setStyleSheet(STYLE)
-    win = MainWindow()
+    win = MainWindow(QSettings(os.path.join(CLIENT_DATA, "settings.ini"), QSettings.Format.IniFormat))
     orig_settings = {}
-    for k in ("quality", "keymap", "address", "invert_scroll", "audio_enabled", "mic_enabled"):
+    for k in ("quality", "keymap", "address", "invert_scroll", "audio_enabled", "mic_enabled", "clip_enabled"):
         orig_settings[k] = win.settings.value(k)
     try:
         test_keymap_module(app)

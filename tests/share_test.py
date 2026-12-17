@@ -32,7 +32,7 @@ HOST_BIN = os.environ.get("MCR_HOST_BIN", os.path.join(ROOT, "host", "build", "M
 SHOT_DIR = os.environ.get("MCR_TEST_SHOT_DIR", "/tmp/mcr_shots")
 os.environ["MCR_DATA_DIR"] = CLIENT_DATA
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import QSettings, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 from mcr_proto import open_control, finalize_welcome, FileChannel  # noqa: E402
 from mcr_share import ShareStore  # noqa: E402
@@ -159,7 +159,7 @@ def main():
     app.setOrganizationName("MCodeRemoteTest")
     app.setApplicationName("client")
     app.setStyleSheet(STYLE)
-    win = MainWindow()
+    win = MainWindow(QSettings(os.path.join(CLIENT_DATA, "settings.ini"), QSettings.Format.IniFormat))
     win.resize(1280, 820)
     win.show()
     pump(app, 250)
@@ -304,7 +304,7 @@ def main():
         msg = ch.recv_json()
         assert msg.get("t") == "welcome" and msg.get("ok"), msg
         keys, _ = finalize_welcome(msg, info)
-        fc = FileChannel("127.0.0.1", PORT + 2, keys["token"], keys["c2f_key"], keys["h2f_key"])
+        fc = FileChannel("127.0.0.1", PORT + 2, keys["file_auth_key"], keys["c2f_key"], keys["h2f_key"])
 
         def upload_ack_of():
             while True:

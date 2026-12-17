@@ -335,7 +335,7 @@ final class HostServer {
         return displays
     }
 
-    // quality: low(省流 960/15fps) / smooth(流畅 1280/20fps) / balanced(均衡 1600/24fps)
+    // quality: low(省流 960/15fps) / smooth(流畅 1280/20fps) / balanced(均衡 1600/30fps)
     //          hd(高清 1920/30fps) / native(原画按窗口) / full(原画全分辨率)
     // fitW/fitH: 客户端画面区域的物理像素尺寸；除 full 外都按窗口缩小，避免白解码大画面
     private func makeConfig(for d: DisplayInfo, quality: String, fitW: Int?, fitH: Int?) -> CaptureEngine.Config {
@@ -355,7 +355,7 @@ final class HostServer {
             capBitrate = 4_000_000
         case "balanced":
             scale = min(1.0, 1600.0 / Double(max(nw, nh)))
-            fps = 24
+            fps = 30
             capBitrate = 8_000_000
         case "hd":
             scale = min(1.0, 1920.0 / Double(max(nw, nh)))

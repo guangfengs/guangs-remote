@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(ROOT, "client"))
 from PySide6.QtCore import QPoint, QPointF, Qt, QMimeData, QUrl, QBuffer, QIODevice, QEvent, QSettings
 from PySide6.QtGui import QGuiApplication, QImage, QColor, QWheelEvent, QInputMethodEvent, QKeySequence
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton
 
 from mcr_ui import STYLE, MainWindow
 
@@ -128,6 +128,29 @@ QApplication.sendEvent(video, ime)
 pump(30)
 tx = [m for m in captured if m.get("t") == "text"]
 check("输入法提交文字发送 text", len(tx) == 1 and tx[0]["text"] == "你好，远程", tx)
+
+# ---- fullscreen overlay & F11 ----
+captured.clear()
+video.setFocus()
+pump(40)
+QTest.keyClick(video, Qt.Key_F11)
+pump(120)
+ov = win._fs_overlay
+check("F11 进入全屏并隐藏工具栏/状态栏", win.isFullScreen() and not win._toolbar.isVisible() and not win.statusBar().isVisible())
+check("全屏时右上角悬浮层可见", ov.isVisible() and ov.parent() is video, (ov.isVisible(), ov.parent()))
+geom = ov.geometry()
+check("悬浮层位于右上角", 0 < geom.y() <= 24 and abs(video.width() - geom.x() - ov.width() - 16) <= 2, (geom, video.width()))
+check("F11 不转发给远端", not any(m.get("t") == "key" for m in captured), captured)
+QTest.keyClick(video, Qt.Key_F11)
+pump(120)
+check("再按 F11 退出全屏并隐藏悬浮层", (not win.isFullScreen()) and (not ov.isVisible()))
+check("退出全屏恢复工具栏/状态栏", win._toolbar.isVisible() and win.statusBar().isVisible())
+win.toggle_fullscreen()
+pump(120)
+QTest.mouseClick(ov.findChild(QPushButton, "fsExit"), Qt.LeftButton)
+pump(120)
+check("点击悬浮层「退出全屏」可退出", (not win.isFullScreen()) and (not ov.isVisible()))
+pump(500)
 
 # ---- local clipboard -> Mac ----
 cb = QGuiApplication.clipboard()

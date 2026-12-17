@@ -85,6 +85,10 @@ QDialog { background: #14161a; }
 QStatusBar { background: #1c1f25; border-top: 1px solid #2a2f38; color: #aeb7c2; }
 QStatusBar::item { border: none; }
 QLabel { background: transparent; }
+QFrame#fsOverlay { background: rgba(20, 22, 26, 232); border: 1px solid #3a4250; border-radius: 10px; }
+QFrame#fsOverlay QLabel { color: #cfd6df; font-size: 12px; }
+QPushButton#fsExit { background: #2f6fed; border: 1px solid #4c8dff; color: #ffffff; font-weight: 600; padding: 4px 14px; }
+QPushButton#fsExit:hover { background: #4480ff; }
 """
 
 MOD_KEYS = {
@@ -429,14 +433,16 @@ class VideoWidget(QWidget):
 
     def event(self, ev):
         if ev.type() == QEvent.Type.ShortcutOverride and self.ctrl.connected:
-            if ev.key() == Qt.Key.Key_F11:
-                ev.ignore()
-            else:
-                ev.accept()
+            # 连接后键盘输入全部由本控件接管（含 F11：本地切换全屏，不转发给远端）
+            ev.accept()
             return True
         return super().event(ev)
 
     def keyPressEvent(self, ev):
+        if ev.key() == Qt.Key.Key_F11:
+            self.ctrl.toggle_fullscreen()
+            ev.accept()
+            return
         if not self.ctrl.connected:
             ev.ignore()
             return
@@ -453,6 +459,9 @@ class VideoWidget(QWidget):
         ev.accept()
 
     def keyReleaseEvent(self, ev):
+        if ev.key() == Qt.Key.Key_F11:
+            ev.accept()
+            return
         if not self.ctrl.connected:
             ev.ignore()
             return
@@ -484,6 +493,9 @@ class VideoWidget(QWidget):
         cb = getattr(self.ctrl, "_schedule_video_config", None)
         if cb is not None:
             cb()
+        pos = getattr(self.ctrl, "_position_fs_overlay", None)
+        if pos is not None:
+            pos()
 
 
 class PairConfirmDialog(QDialog):
@@ -530,7 +542,7 @@ class MainWindow(QMainWindow):
     QUALITIES = [
         ("省流 960·15fps", "low"),
         ("流畅 1280·20fps", "smooth"),
-        ("均衡 1600·24fps", "balanced"),
+        ("均衡 1600·30fps", "balanced"),
         ("高清 1920·30fps", "hd"),
         ("原画 · 按窗口", "native"),
         ("原画 · 全分辨率", "full"),
@@ -754,6 +766,7 @@ class MainWindow(QMainWindow):
         self.video = VideoWidget(self)
         self.video.smooth_scale = self.quality_combo.currentData() not in ("low", "smooth")
         root.addWidget(self.video, 1)
+        self._build_fs_overlay()
 
         sb = QStatusBar()
         sb.setSizeGripEnabled(False)
@@ -1705,11 +1718,49 @@ class MainWindow(QMainWindow):
         if self.transfer_lbl.text() == getattr(self, "_transfer_last", None):
             self.transfer_lbl.setText("")
 
+    def _build_fs_overlay(self):
+        """全屏时右上角的最高层悬浮层（挂在视频控件内并 raise_，始终盖在画面之上）。"""
+        ov = QFrame(self.video)
+        ov.setObjectName("fsOverlay")
+        ov.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        lay = QHBoxLayout(ov)
+        lay.setContentsMargins(12, 5, 7, 5)
+        lay.setSpacing(8)
+        tip = QLabel("全屏中 · F11 也可切换")
+        tip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        lay.addWidget(tip)
+        btn = QPushButton("退出全屏")
+        btn.setObjectName("fsExit")
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setToolTip("退出全屏（也可以按 F11）")
+        btn.clicked.connect(self.toggle_fullscreen)
+        lay.addWidget(btn)
+        ov.adjustSize()
+        ov.hide()
+        self._fs_overlay = ov
+
+    def _position_fs_overlay(self):
+        ov = getattr(self, "_fs_overlay", None)
+        if ov is None:
+            return
+        ov.adjustSize()
+        x = max(8, self.video.width() - ov.width() - 16)
+        ov.move(x, 14)
+        ov.raise_()
+
     def _set_fullscreen_chrome(self, visible):
         self._toolbar.setVisible(visible)
         sb = self.statusBar()
         if sb is not None:
             sb.setVisible(visible)
+        ov = getattr(self, "_fs_overlay", None)
+        if ov is not None:
+            if visible:
+                ov.hide()
+            else:
+                self._position_fs_overlay()
+                ov.show()
+                ov.raise_()
 
     def toggle_fullscreen(self):
         if self.isFullScreen():
@@ -1718,6 +1769,8 @@ class MainWindow(QMainWindow):
         else:
             self.showFullScreen()
             self._set_fullscreen_chrome(False)
+            # 全屏几何尺寸在事件循环里才稳定，下一轮再摆一次右上角悬浮层
+            QTimer.singleShot(0, self._position_fs_overlay)
         self.video.setFocus()
         self._schedule_video_config()
 

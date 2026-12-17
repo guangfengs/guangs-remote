@@ -361,7 +361,8 @@ final class CaptureEngine {
                             scfg.height = config.pixelHeight
                             scfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, config.fps)))
                             scfg.pixelFormat = kCVPixelFormatType_32BGRA
-                            scfg.queueDepth = 4
+                            // Apple 文档：queueDepth 最小值为 3，之前的 4 会多缓冲一帧、增加画面延迟
+                            scfg.queueDepth = 3
                             scfg.showsCursor = false
                             scfg.capturesAudio = wantAudio
                             if wantAudio {
@@ -462,6 +463,22 @@ final class CaptureEngine {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: config.bitrate))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: config.fps))
+        // 远程桌面场景优先编码速度，降低单帧编码延迟
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+        // 显式写入 H.264 颜色元数据（VUI）：采集输出为 sRGB/BT.709 原色，编码器按 BT.709 矩阵转换；
+        // 不写的话 SPS VUI 全为 unspecified，客户端解码器（libav/swscale）会退回 BT.601 猜测，导致颜色偏移。
+        // 文档说明：部分编码器会强制自己的颜色体系（属性只读），此时 VTSessionSetProperty 会返回非 noErr，记录日志便于排查。
+        let colorProps: [(CFString, CFString)] = [
+            (kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2),
+            (kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2),
+            (kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+        ]
+        for (k, v) in colorProps {
+            let st = VTSessionSetProperty(s, key: k, value: v)
+            if st != noErr {
+                dlog("encoder color property failed key=\(k) status=\(st)")
+            }
+        }
         VTCompressionSessionPrepareToEncodeFrames(s)
         self.session = s
         self.encOut = EncoderOutput(sink: sink)

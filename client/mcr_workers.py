@@ -333,7 +333,12 @@ class VideoWorker(threading.Thread):
                     codec.options = {"flags": "low_delay"}
                 except Exception:  # noqa: BLE001
                     pass
-                codec.thread_count = 1
+                # 切片线程在单帧内部并行解码，不引入帧级排队延迟（FRAME 线程会多缓冲多帧）
+                try:
+                    codec.thread_type = "SLICE"
+                    codec.thread_count = max(2, min(4, os.cpu_count() or 2))
+                except Exception:  # noqa: BLE001
+                    codec.thread_count = 1
                 codec.open()
                 while not self._stop_evt.is_set():
                     chunk = vr.recv_chunk()

@@ -196,7 +196,7 @@ def main():
         check("低画质首帧分辨率与协商一致", fr is not None and fr.width() == int(v.get("w", -1)) and fr.height() == int(v.get("h", -1)), (fr.size() if fr is not None else None, v))
 
         # ---- 画质切换：帧率与最大边随档位变化，并都能收到新的视频帧 ----
-        for key, want_fps in (("smooth", 20), ("balanced", 24), ("hd", 30), ("low", 15)):
+        for key, want_fps in (("smooth", 20), ("balanced", 30), ("hd", 30), ("low", 15)):
             idx = win.quality_combo.findData(key)
             check(f"画质档位 {key} 存在", idx >= 0)
             win.quality_combo.setCurrentIndex(idx)
@@ -209,7 +209,9 @@ def main():
                 app,
             )
             check(f"切换画质到 {key} 后新视频流首帧正常", win.current_frame() is not None and f"{win.current_frame().width()}×{win.current_frame().height()} @ {want_fps}fps" == win._video_desc, (win._video_desc, win.current_frame().size() if win.current_frame() is not None else None))
-        check("被控端日志记录多次画质切换", "q=smooth" in log_text() and "q=balanced" in log_text() and "q=hd" in log_text(), log_text()[-400:])
+        # 均衡与高清在小窗口下都是 30fps 且按窗口缩小后参数相同，被控端会跳过重启，不再打印 q=hd
+        lt = log_text()
+        check("被控端日志记录多次画质切换", "q=smooth" in lt and "q=balanced" in lt and "q=low" in lt, lt[-400:])
 
         # ---- 窗口隐藏 / 最小化时暂停解码，恢复后继续 ----
         win.hide()

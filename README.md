@@ -9,11 +9,12 @@
 <p align="center"><b>Windows 主控 → Mac 被控 · 局域网直连远程桌面</b></p>
 
 <p align="center">
-  <img src="docs/screenshots/client_connected.png" width="860" alt="guang's 远程 Windows 客户端已连接 Mac 桌面：实时画面、画质切换、剪贴板与声音开关">
+  <img src="docs/screenshots/client_connected.png" width="860" alt="guang's 远程 Windows 客户端已连接状态：工具栏、状态栏与示意远端桌面">
 </p>
 <p align="center">
   <img src="docs/screenshots/client_idle.png" width="420" alt="guang's 远程 Windows 客户端主界面">
 </p>
+<p align="center"><sub>截图为客户端真实界面离屏渲染（当前版本 UI）；已连接图中的远端桌面为示意画面，不含真实桌面内容。</sub></p>
 
 **English** — *guang's Remote* is an open-source, self-hosted **LAN remote desktop** tool that lets you **control a Mac from Windows**: low-latency **H.264** screen sharing (ScreenCaptureKit + VideoToolbox), keyboard and mouse control, bidirectional **clipboard** sync (text / images / files), **two-way audio**, 6-digit pairing, UDP auto-discovery, automatic reconnect, and end-to-end **ChaCha20-Poly1305 encryption** — no cloud server required.
 
@@ -26,10 +27,11 @@
 ## 功能特性
 
 **画面**
-- 原画级 H.264 视频流，六档画质：省流 960·15fps / 流畅 1280·20fps / 均衡 1600·24fps / 高清 1920·30fps / 原画 · 按窗口 / 原画 · 全分辨率；卡顿或电脑占用高时可切低档
-- 多显示器切换、F11 全屏；调整窗口大小时按窗口尺寸自动重新配置编码
+- 原画级 H.264 视频流，六档画质：省流 960·15fps / 流畅 1280·20fps / 均衡 1600·30fps / 高清 1920·30fps / 原画 · 按窗口 / 原画 · 全分辨率；卡顿或电脑占用高时可切低档
+- 编码流显式写入 BT.709 颜色元数据（原色 / 传递函数 / YCbCr 矩阵），避免 Windows 端解码时按 BT.601 猜测导致偏色
+- 多显示器切换、F11 全屏（全屏时隐藏工具栏和状态栏，右上角悬浮「退出全屏」按钮，再按 F11 也可退出）；调整窗口大小时按窗口尺寸自动重新配置编码
 - 状态栏实时显示帧率 / 码率 / 延迟，画质下拉框提示当前实际传输分辨率与帧率
-- Windows 端低占用优化：解码后只保留最新帧、鼠标移动仅重绘局部光标区域、画质较低时关闭缩放平滑、窗口隐藏 / 最小化到托盘时暂停视频解码（恢复窗口自动续播）
+- Windows 端低占用优化：解码使用切片多线程（单帧内并行，不增加帧级延迟）、解码后只保留最新帧、鼠标移动仅重绘局部光标区域、画质较低时关闭缩放平滑、窗口隐藏 / 最小化到托盘时暂停视频解码（恢复窗口自动续播）
 
 **控制**
 - 鼠标移动 / 左键 / 右键 / 中键 / 双击 / 拖拽 / 滚轮，支持「滚轮反向」
@@ -138,7 +140,7 @@
 - **剪贴板**：文字 / 图片 / 文件 / 文件夹自动双向同步。Windows 复制 → Mac 直接 Cmd+V；Mac 复制 → Windows 直接 Ctrl+V。Mac 端落地位置为 `~/Library/Caches/MCodeRemote/Clipboard/<uuid>/`，Windows 端为临时目录（自动清理）。Windows → Mac 的自动剪贴板写入只在本机生效，不参与 iPhone 通用剪贴板（避免频繁触发 iPhone 的「从这台电脑粘贴」提示）；Mac 自己按 Cmd+C 和 iPhone 上复制仍会照常经系统通用剪贴板互通。互传内容不会写入共享剪贴板。
 - **互传**：点击 Windows 工具栏的「互传」按钮（或 Mac 菜单栏「打开互传窗口（文件 / 文字）…」）打开互传窗口，两端都可发送文字（支持多行，Ctrl+Enter 发送）、文件和文件夹；记录列表显示方向、时间与状态（发送中… / 已发出 / 已送达 / 发送失败）。收到的文字按条保存为 `texts/年-月-日-时间-随机.txt`，文件保存到 `files/`（同名自动改名为 `名字 (1).ext`），窗口里的「打开保存文件夹」可直接打开存储位置。保存目录：Mac 为 `~/Library/Application Support/MCodeRemote/share/`，Windows 为 `%APPDATA%\MCodeRemote\share\`。互传独立于剪贴板同步，关闭剪贴板同步后仍可正常使用。
 - **声音**：勾选「Mac 声音」把 Mac 的系统声音传回 Windows 播放；勾选「麦克风」把 Windows 麦克风的声音送到 Mac 播放。若 Windows 电脑没有麦克风输入设备，「麦克风」勾选框会自动置灰。
-- **画质 / 显示器**：工具栏可切换六档画质与显示器，F11 全屏（全屏时自动隐藏工具栏和状态栏，再按 F11 退出）。默认「均衡 1600·24fps」；如果 Windows 电脑仍然卡或发热，优先选「省流 960·15fps」或「流畅 1280·20fps」，画质下拉框的提示会显示当前实际编码分辨率和帧率。窗口隐藏到托盘或最小化时会自动暂停视频解码，恢复窗口后自动继续。
+- **画质 / 显示器**：工具栏可切换六档画质与显示器，F11 全屏（全屏时自动隐藏工具栏和状态栏，右上角悬浮「退出全屏」按钮，再按 F11 也可退出）。默认「均衡 1600·30fps」；如果 Windows 电脑仍然卡或发热，优先选「省流 960·15fps」或「流畅 1280·20fps」，画质下拉框的提示会显示当前实际编码分辨率和帧率。窗口隐藏到托盘或最小化时会自动暂停视频解码，恢复窗口后自动继续。
 - **自动重连**：连接意外中断后状态栏会显示「连接中断，x 秒后自动重连…」，重连间隔逐步退避（0.6s → 1.2s → 2s → 3s → 5s → 8s），最多次数 30 次；被 Mac 端主动断开、或用户自己点「断开」时不会重连。
 - **托盘**：关闭窗口会最小化到托盘；托盘图标右键可显示主窗口、连接 / 断开、退出。地址、画质、键位映射、滚轮反向、剪贴板与声音开关等设置会自动记住。
 - **发现设备**：启动后自动搜索，每 4 秒刷新一次，也可点「搜索」手动广播；发现列表里已配对设备标注「已配对」，新设备标注「新设备 · 需确认」，选中即填入地址并尝试连接。

@@ -106,7 +106,8 @@
 2. 首次启动按系统提示授予两项权限（菜单栏图标里也能看到权限状态，点击未授权项可跳到对应设置页）：
    - 系统设置 → 隐私与安全性 → **辅助功能** → 打开 guang's 远程被控端（列表里也可能显示为 MCodeRemoteHost）
    - 系统设置 → 隐私与安全性 → **录屏与系统录音** → 打开 guang's 远程被控端
-3. 菜单栏出现「guang's 远程」图标：点击可查看 / 复制本机地址（如 `192.168.1.20:47800`）、查看已配对设备数量、开关「每次连接需确认」、断开当前连接、清除所有已配对设备、Windows 麦克风播放到（系统默认输出 / BlackHole）、打开互传窗口（文件 / 文字）、退出等。
+3. 启动后会打开「guang's 远程被控端」主窗口（Dock 中也会出现图标）：显示等待连接 / 被控中状态、本机地址（可一键复制，如 `192.168.1.20:47800`）、已配对设备数量、每次连接需确认 / 同步剪贴板 / Windows 麦克风播放到（系统默认输出 / BlackHole）开关、辅助功能与屏幕录制权限状态，以及「断开当前连接」「打开互传窗口」「刷新显示器列表」「退出」等操作。
+4. 顶部菜单栏同时保留「guang's 远程」图标（点击可打开主窗口，也有同样的菜单项）。**关闭主窗口（点红叉）不会退出程序**：Dock 图标会隐藏，程序继续只在菜单栏运行并保持监听；需要再次查看时点菜单栏图标 →「打开主窗口」，窗口和 Dock 图标会重新出现。退出请用主窗口 / 菜单栏的「退出 guang's 远程」或 ⌘Q。
 
 > 被控端没有做 Apple 公证。如果 macOS 提示无法打开或已损坏，执行 `xattr -cr /Applications/MCodeRemoteHost.app`，或在「系统设置 → 隐私与安全性」里点「仍要打开」。
 >
@@ -118,7 +119,7 @@
 
 1. 安装 Python 3.12（64 位，安装时勾选 **Add python.exe to PATH**）。
 2. 把 `client/` 整个文件夹（`assets/` 可一并放在同级，或用方式 B 打包进去）复制到 Windows，双击 `run.bat`。首次运行会自动创建 `.venv` 并通过清华镜像安装依赖（约 1–3 分钟，失败时自动改用官方源重试）。如果程序刚启动就退出，`run.bat` 会自动改用控制台方式重跑并停住显示错误信息；也可以直接双击 `run_debug.bat` 查看详细日志。
-3. 在顶部「发现设备」下拉框里选择自动搜索到的 Mac；或者手动在「Mac 地址」填入 Mac 菜单栏显示的地址（如 `192.168.1.20:47800`），点「连接」。
+3. 在顶部「发现设备」下拉框里选择自动搜索到的 Mac；或者手动在「Mac 地址」填入 Mac 主窗口 / 菜单栏显示的地址（如 `192.168.1.20:47800`），点「连接」。
 4. 首次连接时，Mac 会弹出「配对确认」窗口并显示 6 位数字，Windows 客户端也会弹出同一组数字；核对两端一致后，分别在 Windows 点「数字一致，继续」、在 Mac 点「允许连接」完成配对（数字不一致请点取消 / 拒绝）。之后同一台 Windows 再连接无需再确认。
 
 **方式 B：打包成单个 exe（在 Windows 上执行）**
@@ -205,6 +206,7 @@
   - Windows 文件名净化单测：`client/.venv/bin/python tests/filename_test.py`
   - 互传端到端（文字按条保存 / 文件 / 文件夹 / 双向 / 重名 / 异常上传）：`MCR_TEST_PORT=47910 MCR_TEST_DATA_DIR=/tmp/mcr_share_test_data client/.venv/bin/python tests/share_test.py`
   - 测试用 `MCR_DATA_DIR` 可把被控端/客户端的设备记录、互传历史重定向到临时目录；`MCR_TEST_SHARE_HOOK` 仅测试互传接口用（轮询一个 JSON 文件触发 Mac → Windows 发送）。
+  - 被控端主窗口测试钩子（仅测试用）：`MCR_TEST_MAIN_SNAPSHOT=/tmp/main.png` 显示主窗口并渲染截图；再加 `MCR_TEST_MAIN_AUTOSEQ=1` 会自动「关窗口 → 重新打开」验证 Dock 图标隐藏（进程类型变为 UIElement）与恢复；`MCR_NO_PROMPT=1` 时既跳过权限提示也不显示主窗口（保持纯菜单栏运行）。
 - **客户端测试钩子环境变量**：`MCR_AUTOCONNECT=地址:端口`（启动后自动连接）、`MCR_TEST_SHOT=路径`（窗口截图）、`MCR_TEST_QUIT=秒`（延时退出）。
 - **客户端日志**：`%LOCALAPPDATA%\MCodeRemote\logs\client.log`（非 Windows 环境为 `~/.local/state/MCodeRemote/logs/client.log`），滚动保留 3 个 2MB 文件。
 - **提交仓库前请注意**：不要提交 `host/signing/` 下的签名证书与私钥（`mcr.p12`、`*.pem`）、`client/.venv/`、`__pycache__/` 以及编译产物 `host/build/`、`build/compile.log`、`client/build/`、`client/dist/` 等本机文件；发布的 zip 里也不要包含 `host/signing/`。

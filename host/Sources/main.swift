@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var server: HostServer!
     var shareWC: ShareWindowController?
+    var mainWC: MainWindowController?
     let portBase: UInt16 = UInt16(ProcessInfo.processInfo.environment["MCR_PORT"] ?? "") ?? 47800
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -75,6 +76,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         rebuildMenu()
         installTestShareHookIfNeeded()
+        let forceMain = !(env["MCR_TEST_MAIN_SNAPSHOT"] ?? "").isEmpty
+        if noPrompt && !forceMain {
+            // 测试/无界面模式：不显示主窗口，保持纯菜单栏运行
+            NSApp.setActivationPolicy(.accessory)
+        } else {
+            showMainWindow()
+        }
+        installTestMainWindowHookIfNeeded()
+    }
+
+    // MARK: - 主窗口
+
+    func showMainWindow() {
+        if mainWC == nil {
+            let wc = MainWindowController(server: server, portBase: portBase)
+            wc.delegate = self
+            mainWC = wc
+        }
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        mainWC?.show()
+    }
+
+    func mainWindowDidClose() {
+        // 关闭主窗口后隐藏 Dock 图标，只保留菜单栏图标继续运行
+        NSApp.setActivationPolicy(.accessory)
+        dlog("main window closed: activationPolicy=accessory (raw=\(NSApp.activationPolicy().rawValue))")
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { showMainWindow() }
+        return true
+    }
+
+    /// 仅测试用：MCR_TEST_MAIN_SNAPSHOT=/path.png 时显示主窗口并渲染截图；
+    /// 配 MCR_TEST_MAIN_AUTOSEQ=1 时自动执行「关窗口 → 重新打开」以验证 Dock 图标切换。
+    private func installTestMainWindowHookIfNeeded() {
+        let env = ProcessInfo.processInfo.environment
+        guard let snap = env["MCR_TEST_MAIN_SNAPSHOT"], !snap.isEmpty else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.mainWC?.snapshot(to: snap)
+            dlog("test: main window snapshot saved policy=\(NSApp.activationPolicy().rawValue)")
+        }
+        if env["MCR_TEST_MAIN_AUTOSEQ"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.mainWC?.closeWindowForTest()
+                dlog("test: main window close simulated policy=\(NSApp.activationPolicy().rawValue)")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+                self?.showMainWindow()
+                dlog("test: main window reopened policy=\(NSApp.activationPolicy().rawValue)")
+            }
+        }
     }
 
     /// 仅测试用：MCR_TEST_SHARE_HOOK=/path/file 时轮询该文件，把其中的 JSON 指令交给互传接口执行
@@ -156,6 +214,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func rebuildMenu() {
         guard let menu = statusItem.menu else { return }
         menu.removeAllItems()
+
+        let mainItem = NSMenuItem(title: "打开主窗口", action: #selector(openMainWindow(_:)), keyEquivalent: "")
+        mainItem.target = self
+        menu.addItem(mainItem)
+        menu.addItem(.separator())
 
         let info = server.currentSessionInfo()
         if let info = info {
@@ -241,6 +304,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let btn = statusItem.button {
             btn.title = info != nil ? " ● guang's 远程" : " guang's 远程"
         }
+        mainWC?.refresh()
+    }
+
+    @objc func openMainWindow(_ sender: NSMenuItem) {
+        showMainWindow()
     }
 
     @objc func copyAddress(_ sender: NSMenuItem) {
@@ -321,8 +389,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+/// 常规应用所需的最小主菜单（退出快捷键、窗口关闭与文本编辑快捷键）
+func setupMainMenu(_ app: NSApplication, delegate: AppDelegate) {
+    let main = NSMenu()
+
+    let appItem = NSMenuItem()
+    main.addItem(appItem)
+    let appMenu = NSMenu()
+    appMenu.addItem(withTitle: "关于 guang's 远程", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+    appMenu.addItem(.separator())
+    appMenu.addItem(withTitle: "隐藏 guang's 远程", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+    let hideOthers = appMenu.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+    hideOthers.keyEquivalentModifierMask = [.command, .option]
+    appMenu.addItem(withTitle: "显示全部", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+    appMenu.addItem(.separator())
+    appMenu.addItem(withTitle: "退出 guang's 远程", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    appItem.submenu = appMenu
+
+    let windowItem = NSMenuItem()
+    main.addItem(windowItem)
+    let windowMenu = NSMenu(title: "窗口")
+    windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+    let openMain = windowMenu.addItem(withTitle: "打开主窗口", action: #selector(AppDelegate.openMainWindow(_:)), keyEquivalent: "")
+    openMain.target = delegate
+    windowItem.submenu = windowMenu
+
+    let editItem = NSMenuItem()
+    main.addItem(editItem)
+    let editMenu = NSMenu(title: "编辑")
+    editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+    let redo = editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+    redo.keyEquivalentModifierMask = [.command, .shift]
+    editMenu.addItem(.separator())
+    editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    editItem.submenu = editMenu
+
+    app.mainMenu = main
+    app.windowsMenu = windowMenu
+}
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.accessory)
+app.setActivationPolicy(.regular)
+setupMainMenu(app, delegate: delegate)
 app.run()

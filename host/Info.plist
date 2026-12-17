@@ -11,7 +11,6 @@
   <key>CFBundleShortVersionString</key><string>2.0.0</string>
   <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
-  <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>guang's 远程需要在局域网内接受 Windows 电脑的连接。</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>

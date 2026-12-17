@@ -30,6 +30,7 @@ func localIPv4Addresses() -> [String] {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var server: HostServer!
+    var shareWC: ShareWindowController?
     let portBase: UInt16 = UInt16(ProcessInfo.processInfo.environment["MCR_PORT"] ?? "") ?? 47800
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -68,8 +69,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         dlog("host started: screenRecording=\(CGPreflightScreenCaptureAccess()) accessibility=\(AXIsProcessTrusted()) autoApprove=\(server.autoApprove) hostId=\(deviceStore.hostId)")
         setupMenu()
-        server.onStateChange = { [weak self] in self?.rebuildMenu() }
+        server.onStateChange = { [weak self] in
+            self?.rebuildMenu()
+            self?.shareWC?.refreshStatus()
+        }
         rebuildMenu()
+        installTestShareHookIfNeeded()
+    }
+
+    /// 仅测试用：MCR_TEST_SHARE_HOOK=/path/file 时轮询该文件，把其中的 JSON 指令交给互传接口执行
+    /// （测试脚本据此在不依赖 UI 自动化的情况下触发 Mac → Windows 的发送）
+    private func installTestShareHookIfNeeded() {
+        guard let hook = ProcessInfo.processInfo.environment["MCR_TEST_SHARE_HOOK"], !hook.isEmpty else { return }
+        let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let url = URL(fileURLWithPath: hook)
+            guard let data = try? Data(contentsOf: url) else { return }
+            try? FileManager.default.removeItem(at: url)
+            guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let op = obj["op"] as? String else { return }
+            var result: [String: Any] = ["op": op, "ok": true]
+            switch op {
+            case "text":
+                if let err = self.server.sendShareText(obj["text"] as? String ?? "") {
+                    result["ok"] = false
+                    result["msg"] = err
+                }
+            case "files":
+                let paths = obj["paths"] as? [String] ?? []
+                if let err = self.server.sendShareFiles(paths.map { URL(fileURLWithPath: $0) }) {
+                    result["ok"] = false
+                    result["msg"] = err
+                }
+            case "open_share":
+                self.openShareWindow(NSMenuItem())
+            case "snapshot_share":
+                if let p = obj["path"] as? String { self.shareWC?.snapshot(to: p) }
+            default:
+                result["ok"] = false
+                result["msg"] = "unknown op"
+            }
+            if let out = try? JSONSerialization.data(withJSONObject: result),
+               let s = String(data: out, encoding: .utf8) {
+                try? s.write(toFile: hook + ".result", atomically: true, encoding: .utf8)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -136,6 +181,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(it)
         }
 
+        let shareItem = NSMenuItem(title: "打开互传窗口（文件 / 文字）…", action: #selector(openShareWindow(_:)), keyEquivalent: "")
+        shareItem.target = self
+        menu.addItem(shareItem)
+
         menu.addItem(.separator())
 
         let approveItem = NSMenuItem(title: "每次连接需确认（新设备输入 6 位配对码）", action: #selector(toggleApprove(_:)), keyEquivalent: "")
@@ -199,6 +248,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(s, forType: .string)
         server.clipboard.resetBaseline()
+    }
+
+    @objc func openShareWindow(_ sender: NSMenuItem) {
+        if shareWC == nil {
+            let wc = ShareWindowController(server: server)
+            shareWC = wc
+            server.shareStore.onChange = { [weak wc] in wc?.reload() }
+        }
+        shareWC?.show()
     }
 
     @objc func disconnectCurrent(_ sender: NSMenuItem) {

@@ -12,8 +12,13 @@ final class DeviceStore {
 
     init() {
         let fm = FileManager.default
-        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let dir = base.appendingPathComponent("MCodeRemote", isDirectory: true)
+        let dir: URL
+        if let env = ProcessInfo.processInfo.environment["MCR_DATA_DIR"], !env.isEmpty {
+            dir = URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory())
+            dir = base.appendingPathComponent("MCodeRemote", isDirectory: true)
+        }
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         fileURL = dir.appendingPathComponent("trusted_devices.json")
         var loadedHostId: String? = nil

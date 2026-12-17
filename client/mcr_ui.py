@@ -6,6 +6,7 @@ import socket
 import sys
 import threading
 import time
+import uuid
 
 from PySide6.QtCore import QBuffer, QEvent, QIODevice, QMimeData, QPointF, QRectF, QSettings, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QPolygonF
@@ -32,6 +33,8 @@ from mcr_audio import AudioPlayer, AudioWorker, MicCapture
 from mcr_devices import DeviceStore
 from mcr_discover import discover
 from mcr_proto import BASE_PORT
+from mcr_share import ShareStore
+from mcr_share_dialog import ShareDialog
 from mcr_workers import Bridge, ControlWorker, FileWorker, FrameStore, VideoWorker
 
 log = logging.getLogger("mcr.ui")
@@ -412,6 +415,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = QSettings("MCodeRemote", "client")
         self.device_store = DeviceStore()
+        self.share_store = ShareStore()
+        self.share_dialog = None
+        self.host_name = "Mac"
         self.bridge = Bridge(self)
         self.connected = False
         self.connecting = False
@@ -586,6 +592,12 @@ class MainWindow(QMainWindow):
         self.mic_chk.toggled.connect(self._on_mic_toggled)
         row2.addWidget(self.mic_chk)
 
+        row2.addSpacing(4)
+        self.share_btn = QPushButton("互传")
+        self.share_btn.setToolTip("与 Mac 互传文件、文件夹和文字（收到的文字按条保存）")
+        self.share_btn.clicked.connect(self._open_share_dialog)
+        row2.addWidget(self.share_btn)
+
         row2.addStretch(1)
         bar_v.addLayout(row2)
 
@@ -664,6 +676,10 @@ class MainWindow(QMainWindow):
         self.bridge.applyClipboard.connect(self._on_apply_clipboard)
         self.bridge.frameReady.connect(self._on_frame_ready)
         self.bridge.discovered.connect(self._on_discovered)
+        self.bridge.shareText.connect(self._on_share_text)
+        self.bridge.shareOffer.connect(self._on_share_offer)
+        self.bridge.shareAck.connect(self._on_share_ack)
+        self.bridge.shareUpdated.connect(self._on_share_updated)
 
     def _set_state(self, text):
         self.state_lbl.setText(text)
@@ -852,6 +868,7 @@ class MainWindow(QMainWindow):
         self._auto_reconnect = True
         self._user_wanted_connect = True
         self.welcome = welcome
+        self.host_name = str(welcome.get("name") or "Mac")
         self.keys = self.control.keys if self.control else None
         if self.keys is None or self.control is None:
             self._disconnect("连接已断开")
@@ -866,7 +883,9 @@ class MainWindow(QMainWindow):
             self.keys["token"],
             self.keys["c2f_key"],
             self.keys["h2f_key"],
+            share_store=self.share_store,
         )
+        self.file_worker.peer_name = self.host_name
         self.file_worker.start()
 
         self.display_combo.blockSignals(True)
@@ -894,6 +913,8 @@ class MainWindow(QMainWindow):
         else:
             self._set_state("已连接 · 点击画面后即可操作")
         self.video.setFocus()
+        if self.share_dialog is not None:
+            self.share_dialog.set_online(True, self.host_name)
         log.info("connected to %s (%s)", self.control.host, welcome.get("name", ""))
 
     def _on_connect_failed(self, reason):
@@ -941,6 +962,8 @@ class MainWindow(QMainWindow):
         self.video.setCursor(Qt.CursorShape.ArrowCursor)
         self.video._mouse_pos = None
         self.video.update()
+        if self.share_dialog is not None:
+            self.share_dialog.set_online(False)
         self._schedule_reconnect(reason)
 
     def _schedule_reconnect(self, reason=""):
@@ -1000,6 +1023,8 @@ class MainWindow(QMainWindow):
         self.video.setCursor(Qt.CursorShape.ArrowCursor)
         self.video._mouse_pos = None
         self.video.update()
+        if self.share_dialog is not None:
+            self.share_dialog.set_online(False)
         self._set_state(state_text)
         if self.isFullScreen():
             self.showNormal()
@@ -1288,6 +1313,137 @@ class MainWindow(QMainWindow):
     def _on_clip_toggled(self, checked):
         if not checked:
             self._on_transfer("已暂停剪贴板同步")
+
+    # ---------- 互传（文件 / 文件夹 / 文字） ----------
+
+    def _open_share_dialog(self):
+        if self.share_dialog is None:
+            self.share_dialog = ShareDialog(self, self.share_store)
+            self.share_dialog.sendText.connect(self._on_send_share_text)
+            self.share_dialog.sendFiles.connect(self._on_send_share_files)
+        self.share_dialog.set_online(bool(self.connected), self.host_name)
+        self.share_dialog.refresh()
+        self.share_dialog.show()
+        self.share_dialog.raise_()
+        self.share_dialog.activateWindow()
+
+    def _on_share_text(self, msg):
+        if not isinstance(msg, dict):
+            return
+        text = str(msg.get("text", ""))
+        if not text:
+            return
+        peer = str(msg.get("from") or self.host_name or "Mac")
+        self.share_store.add_text(
+            "in",
+            peer,
+            text,
+            msg_id=str(msg.get("id", "") or "") or None,
+            ts=msg.get("ts"),
+            status="delivered",
+            save_file=True,
+        )
+        if self.share_dialog is not None:
+            self.share_dialog.refresh()
+        if getattr(self, "tray", None) is not None:
+            preview = text.replace("\n", " ")[:64]
+            self.tray.showMessage("收到 Mac 发来的文字", preview, QSystemTrayIcon.MessageIcon.Information, 4000)
+
+    def _on_share_offer(self, msg):
+        if not isinstance(msg, dict):
+            return
+        offer_id = str(msg.get("id", "") or "")
+        if not offer_id:
+            return
+        if not self.connected or self.file_worker is None:
+            self.share_store.update_status(offer_id, "failed")
+            self._on_share_updated()
+            return
+        self.file_worker.submit(("download_share", offer_id))
+
+    def _on_share_ack(self, msg):
+        if not isinstance(msg, dict):
+            return
+        mid = str(msg.get("id", "") or "")
+        ok = bool(msg.get("ok"))
+        self.share_store.update_status(mid, "delivered" if ok else "failed")
+        self._on_share_updated()
+
+    def _on_share_updated(self):
+        if self.share_dialog is not None:
+            self.share_dialog.refresh()
+
+    def _on_send_share_text(self, text):
+        text = str(text)
+        if not text.strip():
+            return
+        if not self.connected or self.control is None:
+            return
+        mid = uuid.uuid4().hex
+        ts = time.time()
+        self.share_store.add_text("out", self.host_name, text, msg_id=mid, ts=ts, status="sending", save_file=False)
+        ok = self.control.send({"t": "share_text", "id": mid, "text": text, "ts": ts})
+        if not ok:
+            self.share_store.update_status(mid, "failed")
+        if self.share_dialog is not None:
+            self.share_dialog.refresh()
+
+    def _build_share_entries(self, paths):
+        entries = []
+        for p in paths:
+            if os.path.isfile(p):
+                entries.append({"rel": os.path.basename(p), "abspath": p})
+            elif os.path.isdir(p):
+                base = p.rstrip("\\/")
+                root_name = os.path.basename(base) or "folder"
+                for dp, dn, fn in os.walk(base, followlinks=False):
+                    dn[:] = [d for d in dn if not os.path.islink(os.path.join(dp, d))]
+                    for f in fn:
+                        fp = os.path.join(dp, f)
+                        if not os.path.isfile(fp) or os.path.islink(fp):
+                            continue
+                        rel_in = os.path.relpath(fp, base).replace(os.sep, "/")
+                        entries.append({"rel": f"{root_name}/{rel_in}", "abspath": fp})
+        return entries
+
+    def _on_send_share_files(self, paths):
+        paths = [p for p in (paths or []) if p and os.path.exists(p)]
+        if not paths:
+            return
+        if not self.connected or self.file_worker is None:
+            if self.share_dialog is not None:
+                self.share_dialog.hint_lbl.setText("未连接，无法发送")
+            return
+        entries = self._build_share_entries(paths)
+        if not entries:
+            if self.share_dialog is not None:
+                self.share_dialog.hint_lbl.setText("选中的文件夹为空，未发送")
+            return
+        total = 0
+        for e in entries:
+            try:
+                total += os.path.getsize(e["abspath"])
+            except OSError:
+                pass
+        if total > 2 * 1024 ** 3:
+            ans = QMessageBox.question(
+                self,
+                "发送大文件",
+                f"选中的内容共 {len(entries)} 个文件，约 {total / (1024 ** 3):.2f} GB，确定发送到 Mac 吗？",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        names = []
+        for p in paths:
+            base = os.path.basename(p.rstrip("\\/"))
+            names.append(base or "item")
+        mid = uuid.uuid4().hex
+        ts = time.time()
+        self.share_store.add_file("out", self.host_name, names, msg_id=mid, ts=ts, status="sending")
+        self.file_worker.submit(("upload", "share", entries, mid))
+        if self.share_dialog is not None:
+            self.share_dialog.refresh()
+        self._on_transfer(f"正在发送 {'、'.join(names[:2])}{' 等' if len(names) > 2 else ''} 到 Mac…")
 
     # ---------- misc slots ----------
 

@@ -42,6 +42,10 @@ class Bridge(QObject):
     applyClipboard = Signal(str, object)
     frameReady = Signal()
     discovered = Signal(object)
+    shareText = Signal(dict)
+    shareOffer = Signal(dict)
+    shareAck = Signal(dict)
+    shareUpdated = Signal()
 
 
 class FrameStore:
@@ -233,6 +237,16 @@ class ControlWorker(threading.Thread):
                         self.bridge.pong.emit(time.time() * 1000.0 - ts)
                 elif t == "error":
                     self.bridge.status.emit(str(msg.get("msg", "被控端报错")))
+                elif t == "share_text":
+                    self.bridge.shareText.emit(msg)
+                    try:
+                        ch.send_json({"t": "share_ack", "id": str(msg.get("id", "")), "ok": True})
+                    except Exception:  # noqa: BLE001
+                        pass
+                elif t == "share_offer":
+                    self.bridge.shareOffer.emit(msg)
+                elif t == "share_ack":
+                    self.bridge.shareAck.emit(msg)
                 elif t == "bye":
                     if msg.get("reason") == "host-disconnect":
                         self.closed_by_host = True
@@ -355,7 +369,7 @@ class VideoWorker(threading.Thread):
 class FileWorker(threading.Thread):
     """串行处理剪贴板文件/图片的下载与上传任务。"""
 
-    def __init__(self, bridge: Bridge, host: str, port: int, token: bytes, send_key: bytes, recv_key: bytes):
+    def __init__(self, bridge: Bridge, host: str, port: int, token: bytes, send_key: bytes, recv_key: bytes, share_store=None):
         super().__init__(daemon=True, name="mcr.files")
         self.bridge = bridge
         self.host = host
@@ -363,6 +377,8 @@ class FileWorker(threading.Thread):
         self.token = token
         self.send_key = send_key
         self.recv_key = recv_key
+        self.share_store = share_store
+        self.peer_name = "Mac"
         self._tasks = queue.Queue()
         self._stop_evt = threading.Event()
         self._fc = None
@@ -423,32 +439,51 @@ class FileWorker(threading.Thread):
             task = self._tasks.get()
             if task is None:
                 break
+            share_upload_id = None
+            if task[0] == "upload" and task[1] == "share" and len(task) > 3:
+                share_upload_id = task[3]
             try:
                 if task[0] == "download":
                     self._do_download(task[1])
+                elif task[0] == "download_share":
+                    self._do_download(task[1], share=True)
                 elif task[0] == "upload":
-                    self._do_upload(task[1], task[2])
+                    self._do_upload(task[1], task[2], task[3] if len(task) > 3 else None)
             except ChannelClosed as exc:
                 self._drop_fc()
+                self._mark_share_failed(share_upload_id)
                 self.bridge.status.emit(f"文件通道断开：{exc}")
             except OSError as exc:
                 self._drop_fc()
+                self._mark_share_failed(share_upload_id)
                 self.bridge.status.emit(f"文件传输失败：{exc}")
             except Exception as exc:  # noqa: BLE001
                 self._drop_fc()
+                self._mark_share_failed(share_upload_id)
                 self.bridge.status.emit(f"文件传输异常：{exc}")
         self._drop_fc()
 
-    # --- downloads: from host clipboard offer ---
+    def _mark_share_failed(self, task_id):
+        if not task_id or self.share_store is None:
+            return
+        try:
+            self.share_store.update_status(task_id, "failed")
+            self.bridge.shareUpdated.emit()
+        except Exception:  # noqa: BLE001
+            pass
 
-    def _do_download(self, offer_id: str):
-        self.bridge.transfer.emit("正在接收剪贴板内容…")
+    # --- downloads: from host clipboard offer / 互传 offer ---
+
+    def _do_download(self, offer_id: str, share: bool = False):
+        self.bridge.transfer.emit("正在接收文件…" if share else "正在接收剪贴板内容…")
         fc = self._ensure_fc()
         fc.send_json({"op": "get", "id": offer_id})
         dest = os.path.join(self._recv_root, "recv-" + uuid.uuid4().hex[:10])
         kind = None
         cur_fh = None
         cur_path = None
+        cur_declared = -1
+        cur_written = 0
         files = []
         total_bytes = 0
         last_emit = 0.0
@@ -461,6 +496,11 @@ class FileWorker(threading.Thread):
                         kind = payload.get("kind", "files")
                         os.makedirs(dest, exist_ok=True)
                     elif op == "entry":
+                        try:
+                            cur_declared = int(payload.get("size", -1))
+                        except (TypeError, ValueError):
+                            cur_declared = -1
+                        cur_written = 0
                         parts = sanitize_rel_path(str(payload.get("path", "")))
                         if parts is None:
                             cur_fh = None
@@ -476,15 +516,25 @@ class FileWorker(threading.Thread):
                         if cur_fh is not None:
                             cur_fh.close()
                             cur_fh = None
-                            files.append(cur_path)
+                            if cur_declared >= 0 and cur_written != cur_declared:
+                                self.bridge.status.emit(f"文件不完整：{os.path.basename(cur_path or '')}")
+                            else:
+                                files.append(cur_path)
+                            cur_path = None
                     elif op == "bundle_end":
                         break
                     elif op == "error":
                         self.bridge.status.emit(f"接收失败：{payload.get('msg', '')}")
+                        if share and self.share_store is not None:
+                            try:
+                                fc.send_json({"op": "share_ack", "id": offer_id, "ok": False})
+                            except Exception:  # noqa: BLE001
+                                pass
                         return
                 else:
                     if cur_fh is not None:
                         cur_fh.write(payload)
+                        cur_written += len(payload)
                         total_bytes += len(payload)
                         now = time.monotonic()
                         if now - last_emit > 0.2:
@@ -496,6 +546,10 @@ class FileWorker(threading.Thread):
                     cur_fh.close()
                 except Exception:  # noqa: BLE001
                     pass
+
+        if share or kind == "share":
+            self._finish_share_download(fc, offer_id, dest, files)
+            return
 
         if kind == "image":
             if files:
@@ -519,11 +573,54 @@ class FileWorker(threading.Thread):
             else:
                 self.bridge.transfer.emit("没有可接收的文件")
 
-    # --- uploads: local clipboard → host ---
+    def _finish_share_download(self, fc, offer_id, dest, files):
+        try:
+            if self.share_store is None:
+                raise RuntimeError("未配置存储")
+            tops = []
+            seen = set()
+            for p in files:
+                rel = os.path.relpath(p, dest)
+                top = rel.split(os.sep)[0]
+                if top not in seen:
+                    seen.add(top)
+                    tops.append(os.path.join(dest, top))
+            if not tops:
+                raise RuntimeError("没有收到完整文件")
+            saved_names = []
+            saved_paths = []
+            os.makedirs(self.share_store.files_dir, exist_ok=True)
+            for src in tops:
+                name = os.path.basename(src) or "item"
+                final = self.share_store.unique_name(self.share_store.files_dir, name)
+                target = os.path.join(self.share_store.files_dir, final)
+                shutil.move(src, target)
+                saved_names.append(final)
+                saved_paths.append(target)
+            self.share_store.add_file("in", self.peer_name, saved_names, status="delivered", paths=saved_paths)
+            try:
+                fc.send_json({"op": "share_ack", "id": offer_id, "ok": True, "names": saved_names})
+            except Exception:  # noqa: BLE001
+                pass
+            self.bridge.shareUpdated.emit()
+            self.bridge.transfer.emit("已收到文件：" + ", ".join(saved_names[:3]) + (" 等" if len(saved_names) > 3 else ""))
+        except Exception as exc:  # noqa: BLE001
+            try:
+                fc.send_json({"op": "share_ack", "id": offer_id, "ok": False})
+            except Exception:  # noqa: BLE001
+                pass
+            self.bridge.status.emit(f"接收文件失败：{exc}")
+        finally:
+            shutil.rmtree(dest, ignore_errors=True)
 
-    def _do_upload(self, kind: str, entries):
+    # --- uploads: local clipboard / 互传 → host ---
+
+    def _do_upload(self, kind: str, entries, msg_id: str = None):
         fc = self._ensure_fc()
-        fc.send_json({"op": "upload_begin", "kind": kind})
+        begin = {"op": "upload_begin", "kind": kind}
+        if kind == "share" and msg_id:
+            begin["id"] = msg_id
+        fc.send_json(begin)
         sent = 0
         last_emit = 0.0
 
@@ -563,7 +660,21 @@ class FileWorker(threading.Thread):
         while True:
             typ, payload = fc.recv_message()
             if typ == "J" and payload.get("op") == "upload_ack":
-                if payload.get("ok"):
+                ok = bool(payload.get("ok"))
+                if kind == "share":
+                    names = payload.get("names") or [e.get("rel", "") for e in entries]
+                    if self.share_store is not None and msg_id:
+                        self.share_store.update_status(msg_id, "delivered" if ok else "failed")
+                    self.bridge.shareUpdated.emit()
+                    if ok:
+                        shown = ", ".join(str(n) for n in names[:3])
+                        if len(names) > 3:
+                            shown += " 等"
+                        self.bridge.transfer.emit(f"已发送到 Mac：{shown}")
+                    else:
+                        self.bridge.status.emit(f"发送到 Mac 失败：{payload.get('msg', '')}")
+                    return
+                if ok:
                     self.bridge.transfer.emit("已同步到 Mac 剪贴板")
                 else:
                     self.bridge.status.emit(f"同步到 Mac 失败：{payload.get('msg', '')}")

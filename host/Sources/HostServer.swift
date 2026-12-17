@@ -81,6 +81,7 @@ final class HostServer {
     let clipboard: ClipboardManager
     let micPlayer: MicPlayer
     let deviceStore: DeviceStore
+    let shareStore: ShareStore
     let portBase: UInt16
     var onStateChange: (() -> Void)?
     private(set) var autoApprove = false
@@ -101,6 +102,7 @@ final class HostServer {
         self.clipboard = clipboard
         self.micPlayer = micPlayer
         self.deviceStore = deviceStore
+        self.shareStore = ShareStore()
         self.portBase = portBase
     }
 
@@ -128,6 +130,45 @@ final class HostServer {
     func forgetAllPairedDevices() {
         deviceStore.forgetAll()
         DispatchQueue.main.async { self.onStateChange?() }
+    }
+
+    // MARK: - 互传（文字 / 文件 / 文件夹）
+
+    /// 发送文字到 Windows 客户端；成功返回 nil，失败返回原因
+    func sendShareText(_ text: String) -> String? {
+        if text.isEmpty { return "文字不能为空" }
+        if text.utf8.count > 1024 * 1024 { return "文字过长（最多 1MB）" }
+        stateLock.lock()
+        let s = session
+        stateLock.unlock()
+        guard let s = s else { return "尚未连接 Windows 客户端" }
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let ts = Date().timeIntervalSince1970
+        let msg: [String: Any] = ["t": "share_text", "id": id, "text": text, "ts": ts, "from": deviceStore.hostName]
+        guard s.channel.sendJSON(msg) else { return "发送失败：控制通道已断开" }
+        _ = shareStore.addText(direction: "out", peer: s.clientName, text: text, id: id, ts: ts, status: "sending")
+        return nil
+    }
+
+    /// 发送文件 / 文件夹到 Windows 客户端；成功返回 nil，失败返回原因
+    func sendShareFiles(_ urls: [URL]) -> String? {
+        if urls.isEmpty { return "没有选择文件" }
+        stateLock.lock()
+        let s = session
+        stateLock.unlock()
+        guard let s = s else { return "尚未连接 Windows 客户端" }
+        let files = collectFiles(roots: urls)
+        if files.isEmpty { return "选中的文件为空或无法读取" }
+        let total = files.reduce(0) { $0 + $1.size }
+        let names = urls.map { $0.lastPathComponent.isEmpty ? "item" : $0.lastPathComponent }
+        let offerID = clipboard.offers.add(kind: "share", paths: urls)
+        let msg: [String: Any] = [
+            "t": "share_offer", "id": offerID, "names": names, "count": files.count, "total": total,
+            "from": deviceStore.hostName
+        ]
+        guard s.channel.sendJSON(msg) else { return "发送失败：控制通道已断开" }
+        _ = shareStore.addFile(direction: "out", peer: s.clientName, names: names, id: offerID, ts: Date().timeIntervalSince1970, status: "sent")
+        return nil
     }
 
     func hasBlackHole() -> Bool { MicPlayer.hasBlackHole() }
@@ -625,6 +666,21 @@ final class HostServer {
             case "ping":
                 let ts = obj["ts"] as? Double ?? 0
                 _ = channel.sendJSON(["t": "pong", "ts": ts])
+            case "share_text":
+                let text = obj["text"] as? String ?? ""
+                let id = (obj["id"] as? String) ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
+                let ts = (obj["ts"] as? Double) ?? Date().timeIntervalSince1970
+                if !text.isEmpty && text.utf8.count <= 2 * 1024 * 1024 {
+                    _ = shareStore.addText(direction: "in", peer: cleanName, text: text, id: id, ts: ts, status: "delivered")
+                    _ = channel.sendJSON(["t": "share_ack", "id": id, "ok": true])
+                } else {
+                    _ = channel.sendJSON(["t": "share_ack", "id": id, "ok": false, "msg": "文字为空或过长"])
+                }
+            case "share_ack":
+                if let id = obj["id"] as? String {
+                    let ok = (obj["ok"] as? Bool) ?? false
+                    shareStore.updateStatus(id: id, status: ok ? "delivered" : "failed")
+                }
             case "bye":
                 break recvLoop
             default:
@@ -790,7 +846,12 @@ final class HostServer {
                 case "get":
                     if let id = obj["id"] as? String { handleDownload(channel: ch, offerID: id) }
                 case "upload_begin":
-                    handleUpload(channel: ch, begin: obj)
+                    handleUpload(channel: ch, begin: obj, peer: s.clientName)
+                case "share_ack":
+                    if let id = obj["id"] as? String {
+                        let ok = (obj["ok"] as? Bool) ?? false
+                        shareStore.updateStatus(id: id, status: ok ? "delivered" : "failed")
+                    }
                 default:
                     break
                 }
@@ -852,14 +913,21 @@ final class HostServer {
         return joined
     }
 
-    private func handleUpload(channel: SecureChannel, begin: [String: Any]) {
+    private func handleUpload(channel: SecureChannel, begin: [String: Any], peer: String) {
         let kind = begin["kind"] as? String ?? "files"
-        let destDir = clipboard.uploadsDir.appendingPathComponent(UUID().uuidString)
-        do {
-            try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-        } catch {
-            _ = sendJ(channel, ["op": "upload_ack", "ok": false, "msg": "无法创建目录"])
-            return
+        let isShare = kind == "share"
+        let destDir: URL
+        if isShare {
+            destDir = shareStore.filesDir
+            try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        } else {
+            destDir = clipboard.uploadsDir.appendingPathComponent(UUID().uuidString)
+            do {
+                try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            } catch {
+                _ = sendJ(channel, ["op": "upload_ack", "ok": false, "msg": "无法创建目录"])
+                return
+            }
         }
         var fileURLs: [URL] = []
         var failed: String? = nil
@@ -880,32 +948,61 @@ final class HostServer {
                     failed = "非法文件名"
                     continue
                 }
-                let outURL = destDir.appendingPathComponent(relPath)
-                let parent = outURL.deletingLastPathComponent()
-                try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-                guard FileManager.default.createFile(atPath: outURL.path, contents: nil) else {
+                let declared = (obj["size"] as? NSNumber)?.intValue ?? -1
+                let outURL: URL
+                if isShare {
+                    let ns = relPath as NSString
+                    let base = ns.lastPathComponent
+                    let dirRel = ns.deletingLastPathComponent
+                    var parent = destDir
+                    if !dirRel.isEmpty {
+                        guard let safeDir = sanitizeRelPath(dirRel) else {
+                            failed = "非法文件名"
+                            continue
+                        }
+                        parent = destDir.appendingPathComponent(safeDir, isDirectory: true)
+                        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+                    }
+                    outURL = ShareStore.uniqueURL(in: parent, name: base.isEmpty ? "file" : base)
+                } else {
+                    outURL = destDir.appendingPathComponent(relPath)
+                    try? FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                }
+                let writeURL: URL
+                if isShare {
+                    writeURL = outURL.deletingLastPathComponent().appendingPathComponent(".part-" + UUID().uuidString)
+                } else {
+                    writeURL = outURL
+                }
+                guard FileManager.default.createFile(atPath: writeURL.path, contents: nil) else {
                     failed = "无法写入文件"
                     continue
                 }
                 let fh: FileHandle
                 do {
-                    fh = try FileHandle(forWritingTo: outURL)
+                    fh = try FileHandle(forWritingTo: writeURL)
                 } catch {
                     failed = "无法写入文件"
+                    try? FileManager.default.removeItem(at: writeURL)
                     continue
                 }
+                var written = 0
                 entryLoop: while true {
                     guard let p2 = channel.recvPlain(), let f2 = p2.first else {
                         failed = "连接中断"
                         try? fh.close()
+                        if isShare { try? FileManager.default.removeItem(at: writeURL) }
                         break uploadLoop
                     }
                     if f2 == 0x44 {
+                        let chunk = p2.dropFirst()
                         do {
-                            try fh.write(contentsOf: p2.dropFirst())
+                            try fh.write(contentsOf: chunk)
+                            written += chunk.count
                         } catch {
                             failed = "写入失败"
                             try? fh.close()
+                            if isShare { try? FileManager.default.removeItem(at: writeURL) }
                             break uploadLoop
                         }
                     } else if f2 == 0x4A {
@@ -916,7 +1013,27 @@ final class HostServer {
                     }
                 }
                 try? fh.close()
-                fileURLs.append(outURL)
+                if isShare {
+                    if failed != nil { break uploadLoop }
+                    if declared >= 0 && written != declared {
+                        try? FileManager.default.removeItem(at: writeURL)
+                        failed = "文件不完整：\(relPath)"
+                        continue
+                    }
+                    do {
+                        let finalURL = FileManager.default.fileExists(atPath: outURL.path)
+                            ? ShareStore.uniqueURL(in: outURL.deletingLastPathComponent(), name: outURL.lastPathComponent)
+                            : outURL
+                        try FileManager.default.moveItem(at: writeURL, to: finalURL)
+                        fileURLs.append(finalURL)
+                    } catch {
+                        try? FileManager.default.removeItem(at: writeURL)
+                        failed = "保存文件失败"
+                        continue
+                    }
+                } else {
+                    fileURLs.append(outURL)
+                }
             case "upload_end":
                 break uploadLoop
             default:
@@ -926,6 +1043,13 @@ final class HostServer {
 
         if let failed = failed {
             _ = sendJ(channel, ["op": "upload_ack", "ok": false, "msg": failed])
+            return
+        }
+        if isShare {
+            let names = fileURLs.map { $0.lastPathComponent }
+            let entryID = (begin["id"] as? String) ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            _ = shareStore.addFile(direction: "in", peer: peer, names: names, paths: fileURLs.map { $0.path }, id: entryID, ts: Date().timeIntervalSince1970, status: "delivered")
+            _ = sendJ(channel, ["op": "upload_ack", "ok": true, "count": fileURLs.count, "names": names, "id": entryID])
             return
         }
         if kind == "image" {

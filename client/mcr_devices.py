@@ -5,6 +5,10 @@ import threading
 
 
 def _default_path() -> str:
+    env = os.environ.get("MCR_DATA_DIR")
+    if env:
+        os.makedirs(env, exist_ok=True)
+        return os.path.join(env, "devices.json")
     base = os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
     if os.name != "nt" and not os.environ.get("XDG_CONFIG_HOME"):
         base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
@@ -24,19 +28,37 @@ class DeviceStore:
         self._load()
 
     def _load(self):
+        existed = os.path.exists(self.path)
         data = {}
-        try:
-            with open(self.path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
-            data = {}
+        need_save = not existed
+        if existed:
+            try:
+                with open(self.path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if not isinstance(loaded, dict):
+                    raise ValueError("invalid devices file")
+                data = loaded
+            except ValueError:
+                # 文件损坏：先留备份再重建，绝不悄悄丢掉旧内容
+                try:
+                    os.replace(self.path, self.path + ".corrupt")
+                except OSError:
+                    pass
+                data = {}
+                need_save = True
+            except OSError:
+                # 暂时读不了（权限等）时不要覆盖，避免抹掉已配对信息
+                data = {}
+                need_save = False
         self.self_id = data.get("self_id") or ""
-        if len(self.self_id) != 32:
+        if not isinstance(self.self_id, str) or len(self.self_id) != 32:
             self.self_id = os.urandom(16).hex()
+            need_save = True
         devs = data.get("devices")
         if isinstance(devs, dict):
             self.devices = {k: v for k, v in devs.items() if isinstance(v, dict)}
-        self._save()
+        if need_save:
+            self._save()
 
     def _save(self):
         try:

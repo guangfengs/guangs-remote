@@ -37,6 +37,7 @@
 
 **互通**
 - 剪贴板双向同步：文字 / 图片 / 文件 / 文件夹（>2GB 的文件上传前会确认）
+- **互传文件与文字**：两台电脑可主动互发文字、文件、文件夹（Windows 工具栏「互传」，Mac 菜单栏「打开互传窗口（文件 / 文字）…」）；收到的文字**按条保存**为独立 `txt` 文件，文件自动落盘、同名文件自动改名不覆盖，收发记录持久化保存
 - 双向声音：
   - **Mac 声音**（默认开）：把 Mac 的系统声音传回 Windows 播放
   - **麦克风**（默认关）：把 Windows 麦克风采集的声音送到 Mac 播放（需要 Mac 有可用的音频输出设备；被控端菜单里可切换「Windows 麦克风播放到：系统默认输出 / BlackHole」，装 BlackHole 虚拟声卡后可给会议软件当麦克风用）
@@ -46,6 +47,7 @@
 
 **安全**
 - 新设备首次连接时，Mac 端显示 6 位配对码，在 Windows 端输入后完成配对；已配对设备再次连接免配对码（每次连接需确认默认开启）
+- **配对信息持久保留**：双方的设备 ID 与配对密钥写入本机文件（0600 权限），重启客户端或被控端后仍然免配对码直连；凭据文件损坏时会先备份为 `.corrupt` 再重建，不会静默覆盖
 - X25519 ECDH 握手 + HKDF-SHA256 派生会话密钥，控制 / 视频 / 文件 / 音频通道全部使用 ChaCha20-Poly1305 加密；每条辅助连接再派生独立密钥，避免 nonce 复用
 - 客户端会校验被控端的 HMAC 证明（`host_proof`），防止局域网内冒充被控端
 
@@ -54,7 +56,7 @@
 ```
 .
 ├── host/                  # Mac 被控端（Swift 原生 App，macOS 13+）
-│   ├── Sources/           # 捕获、编码、输入注入、剪贴板、声音、配对、发现、服务端
+│   ├── Sources/           # 捕获、编码、输入注入、剪贴板、声音、配对、发现、服务端、互传（Share.swift）
 │   ├── Info.plist
 │   ├── build.sh           # 编译 + 签名，输出到 host/build/MCodeRemoteHost.app
 │   ├── deploy.sh          # 编译并安装到 /Applications 后启动
@@ -70,12 +72,17 @@
 │   ├── mcr_workers.py     # 视频解码、控制、文件传输线程
 │   ├── mcr_audio.py       # 双向声音
 │   ├── mcr_discover.py    # 局域网设备发现
+│   ├── mcr_share.py       # 互传记录与文字/文件落盘（文字按条保存）
+│   ├── mcr_share_dialog.py # 互传窗口（Windows）
 │   ├── mcr_devices.py     # 本机设备 ID 与已配对凭证
 │   ├── mcr_log.py         # 滚动日志
 │   └── requirements.txt
 ├── assets/                # 图标、Logo、托盘图
 ├── docs/screenshots/      # README 展示截图
-├── tests/gui_smoke.py     # 离屏 GUI 冒烟测试（开发用）
+├── tests/
+│   ├── gui_smoke.py          # 离屏 GUI 冒烟测试（开发用）
+│   ├── pair_persist_test.py  # 跨重启配对保留测试（隔离端口与数据目录）
+│   └── share_test.py         # 互传（文字/文件/文件夹，双向）端到端测试
 └── tools/make_icons.py    # 图标生成脚本
 ```
 
@@ -96,7 +103,7 @@
 2. 首次启动按系统提示授予两项权限（菜单栏图标里也能看到权限状态，点击未授权项可跳到对应设置页）：
    - 系统设置 → 隐私与安全性 → **辅助功能** → 打开 guang's 远程被控端（列表里也可能显示为 MCodeRemoteHost）
    - 系统设置 → 隐私与安全性 → **录屏与系统录音** → 打开 guang's 远程被控端
-3. 菜单栏出现「guang's 远程」图标：点击可查看 / 复制本机地址（如 `192.168.1.20:47800`）、查看已配对设备数量、开关「每次连接需确认」、断开当前连接、清除所有已配对设备、Windows 麦克风播放到（系统默认输出 / BlackHole）、退出等。
+3. 菜单栏出现「guang's 远程」图标：点击可查看 / 复制本机地址（如 `192.168.1.20:47800`）、查看已配对设备数量、开关「每次连接需确认」、断开当前连接、清除所有已配对设备、Windows 麦克风播放到（系统默认输出 / BlackHole）、打开互传窗口（文件 / 文字）、退出等。
 
 > 被控端没有做 Apple 公证。如果 macOS 提示无法打开或已损坏，执行 `xattr -cr /Applications/MCodeRemoteHost.app`，或在「系统设置 → 隐私与安全性」里点「仍要打开」。
 >
@@ -125,6 +132,7 @@
 - **键盘**：Windows 按键自动映射为 Mac 键位：**Ctrl → Command**、**Alt → Option**、**Win → Control**，Shift 不变。例如 Ctrl+A / C / V / Z 对应 Mac 的 Cmd+A / C / V / Z。
 - **中文输入**：Windows 输入法上屏的文字（含中文、emoji）以文字提交方式注入 Mac，不受 Mac 输入法影响；普通字母数字走物理按键（若 Mac 当前是中文输入法，物理字母会进入 Mac 的中文输入法，与在 Mac 上直接打字一致）。
 - **剪贴板**：文字 / 图片 / 文件 / 文件夹自动双向同步。Windows 复制 → Mac 直接 Cmd+V；Mac 复制 → Windows 直接 Ctrl+V。Mac 端落地位置为 `~/Library/Caches/MCodeRemote/Clipboard/<uuid>/`，Windows 端为临时目录（自动清理）。
+- **互传**：点击 Windows 工具栏的「互传」按钮（或 Mac 菜单栏「打开互传窗口（文件 / 文字）…」）打开互传窗口，两端都可发送文字（支持多行，Ctrl+Enter 发送）、文件和文件夹；记录列表显示方向、时间与状态（发送中… / 已发出 / 已送达 / 发送失败）。收到的文字按条保存为 `texts/年-月-日-时间-随机.txt`，文件保存到 `files/`（同名自动改名为 `名字 (1).ext`），窗口里的「打开保存文件夹」可直接打开存储位置。保存目录：Mac 为 `~/Library/Application Support/MCodeRemote/share/`，Windows 为 `%APPDATA%\MCodeRemote\share\`。互传独立于剪贴板同步，关闭剪贴板同步后仍可正常使用。
 - **声音**：勾选「Mac 声音」把 Mac 的系统声音传回 Windows 播放；勾选「麦克风」把 Windows 麦克风的声音送到 Mac 播放。若 Windows 电脑没有麦克风输入设备，「麦克风」勾选框会自动置灰。
 - **画质 / 显示器**：工具栏可切换四档画质与显示器，F11 全屏。
 - **自动重连**：连接意外中断后状态栏会显示「连接中断，x 秒后自动重连…」，重连间隔逐步退避（0.6s → 1.2s → 2s → 3s → 5s → 8s），最多次数 30 次；被 Mac 端主动断开、或用户自己点「断开」时不会重连。
@@ -140,11 +148,11 @@
   - 被控端监听 `0.0.0.0`（所有本机接口），**没有 IP 白名单**：同一局域网内任何设备都能发起连接请求。
   - 准入门槛靠「每次连接需确认」（默认开启）：新设备必须输入 Mac 上显示的 6 位配对码才能配对，配对成功后该设备会保存密钥、之后免码连接。**关闭「每次连接需确认」后，局域网内任何设备都能直接连上来**——请不要关闭，或只在可信网络短暂使用。
   - 不支持跨公网 / 内网穿透，仅建议在家庭 / 个人可信局域网使用；公共 Wi-Fi 下请退出被控端。
-  - 已配对设备密钥保存在本机（Mac：`~/Library/Application Support/MCodeRemote/trusted_devices.json`，Windows：`%APPDATA%\MCodeRemote\devices.json` 或 `~/Library/Application Support/MCodeRemote/devices.json`），文件权限 0600；不再信任某台设备时在 Mac 菜单里点「清除所有已配对设备」。
+  - 已配对设备密钥保存在本机（Mac：`~/Library/Application Support/MCodeRemote/trusted_devices.json`，Windows：`%APPDATA%\MCodeRemote\devices.json` 或 `~/Library/Application Support/MCodeRemote/devices.json`），文件权限 0600，重启后保留；不再信任某台设备时在 Mac 菜单里点「清除所有已配对设备」。互传接收的文件与文字存放在 `MCodeRemote/share/`（Mac 为 Application Support，Windows 为 `%APPDATA%`），同样每一条单独保存，不会被覆盖。
 
 ## 已知限制
 
-本项目主要在 Mac 上开发。Mac 被控端已在真机做过端到端实测（原画捕获、键鼠真实注入、剪贴板文字 / 图片 / 文件双向、Mac 系统声音回传、Windows 麦克风 PCM 播放到 Mac、配对码流程、断线自动重连、Mac 端主动断开等）。
+本项目主要在 Mac 上开发。Mac 被控端已在真机做过端到端实测（原画捕获、键鼠真实注入、剪贴板文字 / 图片 / 文件双向、Mac 系统声音回传、Windows 麦克风 PCM 播放到 Mac、配对码流程、断线自动重连、Mac 端主动断开、跨重启配对保留、互传双向文字/文件/文件夹等）。
 
 **Windows 真机尚未完整实测**（目前只验证了 win_amd64 依赖 wheel 解析、离屏 GUI 冒烟测试与协议层测试），以下行为可能需要真实 Windows 环境继续确认：
 
@@ -152,6 +160,7 @@
 - Windows 微软拼音等输入法的上屏行为；
 - 真实局域网 Wi-Fi 带宽 / 延迟下的原画流畅度（码率固定档位，无自适应）；
 - Windows 端麦克风采集与播放的设备兼容性（开发机没有麦克风输入设备，只验证了无设备时的置灰逻辑与合成 PCM 的协议链路）；
+- Windows 真机上的互传文件夹选择对话框、接收路径 `%APPDATA%\MCodeRemote\share` 与资源管理器打开行为（协议与离屏 GUI 已通过测试）；
 - Mac 端用 BlackHole 虚拟声卡接收 Windows 麦克风的选项（开发机未安装 BlackHole，代码路径未实测，默认走系统默认输出）；
 - `client/build_exe.bat` 打包出的 exe（脚本按 PyInstaller 官方写法编写，但本机没有 Windows / PyInstaller，未实际打包验证）。
 
@@ -181,8 +190,11 @@
   launchctl unsetenv MCR_AUTO_APPROVE
   pkill -f MCodeRemoteHost
   ```
-- **GUI 冒烟测试**（需被控端以 `MCR_AUTO_APPROVE=1` 运行）：
-  `QT_QPA_PLATFORM=offscreen client/.venv/bin/python tests/gui_smoke.py`
+- **测试（使用隔离端口与数据目录，不会动正式配对/互传记录）**：
+  - GUI 冒烟（需被控端以 `MCR_AUTO_APPROVE=1` 运行）：`QT_QPA_PLATFORM=offscreen MCR_TEST_HOST=127.0.0.1:47910 client/.venv/bin/python tests/gui_smoke.py`
+  - 跨重启配对保留：`MCR_TEST_PORT=47900 MCR_TEST_DATA_DIR=/tmp/mcr_pair_persist_data client/.venv/bin/python tests/pair_persist_test.py`
+  - 互传端到端（文字按条保存 / 文件 / 文件夹 / 双向 / 重名 / 异常上传）：`MCR_TEST_PORT=47910 MCR_TEST_DATA_DIR=/tmp/mcr_share_test_data client/.venv/bin/python tests/share_test.py`
+  - 测试用 `MCR_DATA_DIR` 可把被控端/客户端的设备记录、互传历史重定向到临时目录；`MCR_TEST_SHARE_HOOK` 仅测试互传接口用（轮询一个 JSON 文件触发 Mac → Windows 发送）。
 - **客户端测试钩子环境变量**：`MCR_AUTOCONNECT=地址:端口`（启动后自动连接）、`MCR_TEST_SHOT=路径`（窗口截图）、`MCR_TEST_QUIT=秒`（延时退出）。
 - **客户端日志**：`%LOCALAPPDATA%\MCodeRemote\logs\client.log`（非 Windows 环境为 `~/.local/state/MCodeRemote/logs/client.log`），滚动保留 3 个 2MB 文件。
 - **提交仓库前请注意**：不要提交 `host/signing/` 下的签名证书与私钥（`mcr.p12`、`*.pem`）、`client/.venv/`、`__pycache__/` 以及编译产物 `host/build/`、`build/compile.log`、`client/build/`、`client/dist/` 等本机文件；发布的 zip 里也不要包含 `host/signing/`。

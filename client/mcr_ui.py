@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 
-from PySide6.QtCore import QBuffer, QEvent, QIODevice, QMimeData, QPointF, QRectF, QSettings, Qt, QTimer, QUrl
+from PySide6.QtCore import QBuffer, QEvent, QIODevice, QMimeData, QPoint, QPointF, QRectF, QSettings, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 from mcr_audio import AudioPlayer, AudioWorker, MicCapture
 from mcr_devices import DeviceStore
 from mcr_discover import discover
+from mcr_keymap import KeymapDialog, load_keymap, save_keymap
 from mcr_proto import BASE_PORT
 from mcr_share import ShareStore
 from mcr_share_dialog import ShareDialog
@@ -128,6 +129,13 @@ class VideoWidget(QWidget):
         self._last_down = None
         self._clicks = 1
         self._held_button = None
+        self.smooth_scale = True
+        self._last_move_sent = 0.0
+        self._pending_move = None
+        self._move_timer = QTimer(self)
+        self._move_timer.setSingleShot(True)
+        self._move_timer.setInterval(12)
+        self._move_timer.timeout.connect(self._flush_move)
 
     # ---------- painting ----------
 
@@ -139,9 +147,13 @@ class VideoWidget(QWidget):
             img, arr = pair  # arr 是 QImage 的像素内存持有者，整个过程保持在作用域内
             if not img.isNull():
                 r = self._image_rect(img)
-                if self.ctrl.connected:
-                    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-                p.drawImage(r, img)
+                near_native = abs(r.width() - img.width()) <= 1.01 and abs(r.height() - img.height()) <= 1.01
+                if near_native:
+                    p.drawImage(QPoint(int(round(r.x())), int(round(r.y()))), img)
+                else:
+                    if self.ctrl.connected and self.smooth_scale:
+                        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                    p.drawImage(r, img)
                 if self.ctrl.connected and self._mouse_pos is not None:
                     if self.hasFocus():
                         self._draw_cursor(p)
@@ -221,7 +233,7 @@ class VideoWidget(QWidget):
         p.drawText(
             QRectF(60, h / 2 + 60, w - 120, 60),
             Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap,
-            "局域网直连 · 原画画质 · 剪贴板文字 / 图片 / 文件互通 · 双向声音 · F11 全屏",
+            "局域网直连 · 多档画质 · 剪贴板文字 / 图片 / 文件互通 · 双向声音 · F11 全屏",
         )
 
     # ---------- coordinate helpers ----------
@@ -239,13 +251,47 @@ class VideoWidget(QWidget):
 
     # ---------- mouse ----------
 
+    def _cursor_rect(self, pos):
+        return QRectF(pos.x() - 4, pos.y() - 4, 20, 28).toAlignedRect()
+
+    def _update_cursor_regions(self, old_pos, new_pos):
+        if not self.hasFocus():
+            return
+        rect = None
+        for pos in (old_pos, new_pos):
+            if pos is None:
+                continue
+            r = self._cursor_rect(pos)
+            rect = r if rect is None else rect.united(r)
+        if rect is not None:
+            self.update(rect)
+
+    def _flush_move(self):
+        if not self.ctrl.connected:
+            self._pending_move = None
+            return
+        n = self._pending_move
+        if n is None:
+            return
+        self._pending_move = None
+        self._last_move_sent = time.monotonic()
+        self.ctrl.send_input({"t": "mm", "x": n[0], "y": n[1]})
+
     def mouseMoveEvent(self, ev):
         if self.ctrl.connected:
-            self._mouse_pos = ev.position()
-            n = self._norm(ev.position())
+            pos = ev.position()
+            old = self._mouse_pos
+            self._mouse_pos = pos
+            # 只重绘旧/新光标小区域，避免鼠标移动时重绘整幅远端画面
+            self._update_cursor_regions(old, pos)
+            n = self._norm(pos)
             if n is not None:
-                self.ctrl.send_input({"t": "mm", "x": n[0], "y": n[1]})
-            self.update()
+                self._pending_move = n
+                now = time.monotonic()
+                if now - self._last_move_sent >= 0.012:
+                    self._flush_move()
+                elif not self._move_timer.isActive():
+                    self._move_timer.start(12)
         ev.accept()
 
     def enterEvent(self, ev):
@@ -257,6 +303,8 @@ class VideoWidget(QWidget):
     def leaveEvent(self, ev):
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self._mouse_pos = None
+        self._pending_move = None
+        self._move_timer.stop()
         self.update()
         super().leaveEvent(ev)
 
@@ -403,17 +451,22 @@ class VideoWidget(QWidget):
 
 class MainWindow(QMainWindow):
     QUALITIES = [
+        ("省流 960·15fps", "low"),
+        ("流畅 1280·20fps", "smooth"),
+        ("均衡 1600·24fps", "balanced"),
+        ("高清 1920·30fps", "hd"),
         ("原画 · 按窗口", "native"),
         ("原画 · 全分辨率", "full"),
-        ("高清 1920", "hd"),
-        ("流畅 1280", "smooth"),
     ]
+    DEFAULT_QUALITY = "balanced"
     RECONNECT_DELAYS = [0.6, 1.2, 2.0, 3.0, 5.0, 8.0]
     MAX_RECONNECT = 30
 
     def __init__(self):
         super().__init__()
         self.settings = QSettings("MCodeRemote", "client")
+        self.keymap = load_keymap(self.settings)
+        self._video_desc = ""
         self.device_store = DeviceStore()
         self.share_store = ShareStore()
         self.share_dialog = None
@@ -443,6 +496,8 @@ class MainWindow(QMainWindow):
         self.invert_scroll = self.settings.value("invert_scroll", False, type=bool)
         self._suppress_clip_until = 0.0
         self._rtt = None
+        self._video_cfg = None
+        self._video_suspended = False
 
         self._ping_timer = QTimer(self)
         self._ping_timer.setInterval(1000)
@@ -470,6 +525,7 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(ic)
         self.resize(1280, 820)
         self._build_ui()
+        self._update_quality_tooltip()
         self._wire_bridge()
         self._setup_tray()
         self._mic_ok, self._mic_msg = MicCapture.availability()
@@ -563,15 +619,22 @@ class MainWindow(QMainWindow):
 
         row2.addWidget(QLabel("画质"))
         self.quality_combo = QComboBox()
-        self.quality_combo.setEnabled(False)
         self.quality_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         for label, key in self.QUALITIES:
             self.quality_combo.addItem(label, key)
-        saved_q = self.settings.value("quality", "native", type=str)
+        saved_q = self.settings.value("quality", self.DEFAULT_QUALITY, type=str)
+        if self.quality_combo.findData(saved_q) < 0:
+            saved_q = self.DEFAULT_QUALITY
         idx = self.quality_combo.findData(saved_q)
         self.quality_combo.setCurrentIndex(max(0, idx))
         self.quality_combo.currentIndexChanged.connect(self._on_video_setting_changed)
         row2.addWidget(self.quality_combo)
+
+        row2.addSpacing(4)
+        self.keymap_btn = QPushButton("键位…")
+        self.keymap_btn.setToolTip("自定义 Windows → Mac 键位映射（Ctrl / Alt / Win 修饰键与单键映射）")
+        self.keymap_btn.clicked.connect(self._open_keymap_dialog)
+        row2.addWidget(self.keymap_btn)
 
         self.clip_chk = QCheckBox("同步剪贴板")
         self.clip_chk.setChecked(True)
@@ -604,6 +667,7 @@ class MainWindow(QMainWindow):
         root.addWidget(bar)
 
         self.video = VideoWidget(self)
+        self.video.smooth_scale = self.quality_combo.currentData() not in ("low", "smooth")
         root.addWidget(self.video, 1)
 
         sb = QStatusBar()
@@ -685,6 +749,9 @@ class MainWindow(QMainWindow):
         self.state_lbl.setText(text)
 
     def _on_frame_ready(self):
+        # 消费合并标记后再安排整窗重绘；只在收到新帧信号时做，避免鼠标局部重绘误吞新帧
+        if self.store is not None:
+            self.store.take_pending()
         self.video.update()
 
     def current_pair(self):
@@ -841,8 +908,9 @@ class MainWindow(QMainWindow):
             port,
             client_name,
             device_store=self.device_store,
-            quality=self.quality_combo.currentData() or "native",
+            quality=self.quality_combo.currentData() or self.DEFAULT_QUALITY,
             fit=self._fit_size(),
+            keymap=self.keymap,
         )
         self.control.start()
 
@@ -897,12 +965,14 @@ class MainWindow(QMainWindow):
         self.display_combo.blockSignals(False)
         self.display_combo.setEnabled(self.display_combo.count() > 1)
         self.quality_combo.setEnabled(True)
+        self.video.smooth_scale = self.quality_combo.currentData() not in ("low", "smooth")
         self.connect_btn.setText("断开")
         self.addr_edit.setEnabled(False)
         self.discover_combo.setEnabled(False)
         self.search_btn.setEnabled(False)
 
         v = welcome.get("video", {})
+        self._update_quality_tooltip(int(v.get("w", 0)), int(v.get("h", 0)), int(v.get("fps", 30)))
         self._start_video(int(v.get("w", 0)), int(v.get("h", 0)), int(v.get("fps", 30)))
         self._start_audio()
         self._ping_timer.start()
@@ -956,7 +1026,6 @@ class MainWindow(QMainWindow):
         self.connect_btn.setText("断开")
         self.addr_edit.setEnabled(False)
         self.display_combo.setEnabled(False)
-        self.quality_combo.setEnabled(False)
         self.transfer_lbl.setText("")
         self.stats_lbl.setText("— fps · — Mbps · — ms")
         self.video.setCursor(Qt.CursorShape.ArrowCursor)
@@ -1002,6 +1071,8 @@ class MainWindow(QMainWindow):
             self.control = None
             cw.stop()
         self.store = None
+        self._video_cfg = None
+        self._video_suspended = False
         self.keys = None
         self.welcome = None
 
@@ -1017,9 +1088,10 @@ class MainWindow(QMainWindow):
         self.discover_combo.setEnabled(True)
         self.search_btn.setEnabled(True)
         self.display_combo.setEnabled(False)
-        self.quality_combo.setEnabled(False)
         self.transfer_lbl.setText("")
         self.stats_lbl.setText("— fps · — Mbps · — ms")
+        self._video_desc = ""
+        self._update_quality_tooltip()
         self.video.setCursor(Qt.CursorShape.ArrowCursor)
         self.video._mouse_pos = None
         self.video.update()
@@ -1034,9 +1106,15 @@ class MainWindow(QMainWindow):
     # ---------- video ----------
 
     def _start_video(self, w, h, fps):
+        self._video_cfg = (w, h, fps)
         self._stop_video()
         if w <= 0 or h <= 0 or self.keys is None or self.control is None:
             return
+        # 窗口最小化或隐藏到托盘时暂停解码，避免后台空耗 Windows CPU
+        if not self.isVisible() or self.isMinimized():
+            self._video_suspended = True
+            return
+        self._video_suspended = False
         self.store = FrameStore(w, h)
         self._video_worker = VideoWorker(
             self.bridge,
@@ -1061,7 +1139,50 @@ class MainWindow(QMainWindow):
     def _on_video_config(self, w, h, fps):
         if not self.connected:
             return
+        self._update_quality_tooltip(w, h, fps)
         self._start_video(w, h, fps)
+
+    def _suspend_video(self):
+        if not self.connected:
+            return
+        self._video_suspended = True
+        self._stop_video()
+
+    def _resume_video_if_needed(self):
+        if not self.connected or not self._video_suspended:
+            return
+        if not self.isVisible() or self.isMinimized():
+            return
+        cfg = self._video_cfg
+        if not cfg or self._video_worker is not None or self.keys is None or self.control is None:
+            return
+        self._video_suspended = False
+        self._start_video(*cfg)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self._resume_video_if_needed()
+
+    def hideEvent(self, ev):
+        self._suspend_video()
+        super().hideEvent(ev)
+
+    def changeEvent(self, ev):
+        super().changeEvent(ev)
+        if ev.type() == QEvent.Type.WindowStateChange:
+            if self.isMinimized():
+                self._suspend_video()
+            else:
+                self._resume_video_if_needed()
+
+    def _update_quality_tooltip(self, w=0, h=0, fps=0):
+        if w and h:
+            self._video_desc = f"{w}×{h} @ {fps}fps"
+        base = "画质越低，Mac 编码压力与 Windows 解码 / 渲染占用越少；卡顿时选「省流」或「流畅」。"
+        if getattr(self, "_video_desc", ""):
+            self.quality_combo.setToolTip(f"当前传输：{self._video_desc}\n{base}")
+        else:
+            self.quality_combo.setToolTip(base)
 
     def _prompt_video_config(self):
         """界面变化后（窗口大小 / 显示器 / 画质）通知被控端按新尺寸出图。"""
@@ -1086,10 +1207,22 @@ class MainWindow(QMainWindow):
         self._resize_timer.start()
 
     def _on_video_setting_changed(self, *_):
+        q = self.quality_combo.currentData() or self.DEFAULT_QUALITY
+        self.settings.setValue("quality", q)
+        self.video.smooth_scale = q not in ("low", "smooth")
+        self._update_quality_tooltip()
         if not self.connected or self.control is None:
             return
-        self.settings.setValue("quality", self.quality_combo.currentData())
         self._prompt_video_config()
+
+    def _open_keymap_dialog(self):
+        dlg = KeymapDialog(self.keymap, self)
+        if not dlg.exec():
+            return
+        self.keymap = save_keymap(self.settings, dlg.result_keymap())
+        if self.connected and self.control is not None:
+            self.control.send({"t": "keymap", "keymap": self.keymap})
+        self._on_transfer("键位映射已保存" + ("，已生效" if self.connected else "，连接后生效"))
 
     # ---------- audio ----------
 
@@ -1234,12 +1367,21 @@ class MainWindow(QMainWindow):
 
     # ---------- clipboard (local -> remote) ----------
 
+    def _on_share_copy_started(self):
+        # 互传窗口复制文字只留在 Windows 本机，不向 Mac / iPhone 剪贴板同步
+        self._suppress_clip_until = time.monotonic() + 0.8
+
     def _on_clipboard_changed(self):
         if not self.connected or not self.clip_chk.isChecked():
             return
         if self.control is None or self.file_worker is None:
             return
         if time.monotonic() < self._suppress_clip_until:
+            return
+        dlg = self.share_dialog
+        fw = QApplication.focusWidget()
+        if dlg is not None and dlg.isVisible() and fw is not None and (fw is dlg or dlg.isAncestorOf(fw)):
+            # 在互传窗口内选中文字按 Ctrl+C 也不参与剪贴板同步
             return
         cb = QGuiApplication.clipboard()
         mime = cb.mimeData()
@@ -1321,6 +1463,7 @@ class MainWindow(QMainWindow):
             self.share_dialog = ShareDialog(self, self.share_store)
             self.share_dialog.sendText.connect(self._on_send_share_text)
             self.share_dialog.sendFiles.connect(self._on_send_share_files)
+            self.share_dialog.copyStarted.connect(self._on_share_copy_started)
         self.share_dialog.set_online(bool(self.connected), self.host_name)
         self.share_dialog.refresh()
         self.share_dialog.show()

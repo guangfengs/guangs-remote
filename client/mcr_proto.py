@@ -123,7 +123,7 @@ def tcp_connect(host: str, port: int, timeout: float = 8.0) -> socket.socket:
     return sock
 
 
-def open_control(host: str, port: int, name: str, device_id: str = "", secret_lookup=None, quality: str = "native", fit=None):
+def open_control(host: str, port: int, name: str, device_id: str = "", secret_lookup=None, quality: str = "native", fit=None, keymap=None):
     """连接控制端口并完成 v2 握手，发送 hello。
 
     返回 (SecureChannel, info)。info 包含：
@@ -153,6 +153,8 @@ def open_control(host: str, port: int, name: str, device_id: str = "", secret_lo
         hello = {"t": "hello", "name": name[:60], "version": 2, "device": device_id, "quality": quality}
         if fit:
             hello["fit"] = [int(fit[0]), int(fit[1])]
+        if keymap:
+            hello["keymap"] = keymap
         if secret:
             hello["proof"] = client_proof(secret, salt)
         ch.send_json(hello)

@@ -105,7 +105,7 @@ class FrameStore:
 
 
 class ControlWorker(threading.Thread):
-    def __init__(self, bridge: Bridge, host: str, port: int, client_name: str, device_store=None, quality: str = "native", fit=None):
+    def __init__(self, bridge: Bridge, host: str, port: int, client_name: str, device_store=None, quality: str = "native", fit=None, keymap=None):
         super().__init__(daemon=True, name="mcr.control")
         self.bridge = bridge
         self.host = host
@@ -114,6 +114,7 @@ class ControlWorker(threading.Thread):
         self.device_store = device_store
         self.quality = quality
         self.fit = fit
+        self.keymap = keymap
         self.ch = None
         self.keys = None
         self.welcome = None
@@ -137,6 +138,7 @@ class ControlWorker(threading.Thread):
                 secret_lookup=self.device_store.secret_for if self.device_store is not None else None,
                 quality=self.quality,
                 fit=self.fit,
+                keymap=self.keymap,
             )
         except ChannelClosed as exc:
             self.bridge.connectFailed.emit(str(exc))
@@ -326,12 +328,15 @@ class VideoWorker(threading.Thread):
                 while not self._stop_evt.is_set():
                     chunk = vr.recv_chunk()
                     self.store.add_bytes(len(chunk))
+                    # 同一批数据里若解码出多帧，只转换最新一帧，减少 Windows 端转换与内存分配开销
+                    last_frame = None
                     for packet in codec.parse(chunk):
                         for frame in codec.decode(packet):
-                            arr = frame.to_ndarray(format="bgra")
-                            h, w = arr.shape[0], arr.shape[1]
-                            if w != self.width or h != self.height:
-                                continue
+                            last_frame = frame
+                    if last_frame is not None:
+                        arr = last_frame.to_ndarray(format="bgra")
+                        h, w = arr.shape[0], arr.shape[1]
+                        if w == self.width and h == self.height:
                             qimg = QImage(arr.data, w, h, arr.strides[0], QImage.Format.Format_ARGB32)
                             if self.store.set_frame(qimg, arr):
                                 self.bridge.frameReady.emit()

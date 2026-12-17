@@ -120,7 +120,12 @@ final class ClipboardManager {
     }
 
     // Called when a client connects so we do not replay an old clipboard copy.
+    // 主线程调用时同步更新，避免主队列定时器在异步块之前先读到新 changeCount 又把它发出去。
     func resetBaseline() {
+        if Thread.isMainThread {
+            lastChangeCount = NSPasteboard.general.changeCount
+            return
+        }
         DispatchQueue.main.async {
             self.lastChangeCount = NSPasteboard.general.changeCount
         }

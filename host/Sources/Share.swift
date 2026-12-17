@@ -405,9 +405,12 @@ final class ShareWindowController: NSObject, NSWindowDelegate, NSTableViewDataSo
         guard row >= 0, row < rows.count else { return }
         let e = rows[row]
         guard (e["kind"] as? String) == "text", let text = e["text"] as? String, !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        setStatus("已复制选中文字")
+        // 互传内容只复制到 Mac 本机剪贴板，不参与通用剪贴板（不推到 iPhone），也不再同步回 Windows
+        let pb = NSPasteboard.general
+        _ = pb.prepareForNewContents(with: .currentHostOnly)
+        pb.setString(text, forType: .string)
+        server.clipboard.resetBaseline()
+        setStatus("已复制选中文字（仅本机）")
     }
 
     @objc func sendTextTapped() {

@@ -328,27 +328,39 @@ final class HostServer {
         return displays
     }
 
-    // quality: native(按窗口) / full(全分辨率) / hd(上限1920) / smooth(上限1280)
+    // quality: low(省流 960/15fps) / smooth(流畅 1280/20fps) / balanced(均衡 1600/24fps)
+    //          hd(高清 1920/30fps) / native(原画按窗口) / full(原画全分辨率)
     // fitW/fitH: 客户端画面区域的物理像素尺寸；除 full 外都按窗口缩小，避免白解码大画面
     private func makeConfig(for d: DisplayInfo, quality: String, fitW: Int?, fitH: Int?) -> CaptureEngine.Config {
         let nw = max(2, d.pixelWidth)
         let nh = max(2, d.pixelHeight)
         var scale = 1.0
+        var fps = 30
         var capBitrate = 24_000_000
         switch quality {
+        case "low":
+            scale = min(1.0, 960.0 / Double(max(nw, nh)))
+            fps = 15
+            capBitrate = 2_500_000
         case "smooth":
             scale = min(1.0, 1280.0 / Double(max(nw, nh)))
-            if scale >= 0.999 && nw > 1600 { scale = 0.75 }
-            capBitrate = 6_000_000
+            fps = 20
+            capBitrate = 4_000_000
+        case "balanced":
+            scale = min(1.0, 1600.0 / Double(max(nw, nh)))
+            fps = 24
+            capBitrate = 8_000_000
         case "hd":
             scale = min(1.0, 1920.0 / Double(max(nw, nh)))
-            if scale >= 0.999 && nw > 1600 { scale = 0.85 }
+            fps = 30
             capBitrate = 12_000_000
         case "full":
             scale = 1.0
+            fps = 30
             capBitrate = 24_000_000
         default:
             scale = 1.0
+            fps = 30
             capBitrate = 24_000_000
         }
         if quality != "full", let fw = fitW, let fh = fitH, fw > 0, fh > 0 {
@@ -361,9 +373,11 @@ final class HostServer {
         h = max(2, min(h, nh & ~1))
         var bitrate = capBitrate
         if quality != "full" {
-            bitrate = min(capBitrate, max(1_500_000, Int(Double(w * h) * 6.0)))
+            // 码率随帧率缩放（约 0.18 bit/像素/帧），低画质下更省带宽与解码
+            let target = Int(Double(w * h) * Double(fps) * 0.18)
+            bitrate = min(capBitrate, max(1_000_000, target))
         }
-        return CaptureEngine.Config(displayID: d.id, pixelWidth: w, pixelHeight: h, fps: 30, bitrate: bitrate, frame: d.frame)
+        return CaptureEngine.Config(displayID: d.id, pixelWidth: w, pixelHeight: h, fps: fps, bitrate: bitrate, frame: d.frame)
     }
 
     // MARK: - Control channel
@@ -564,6 +578,10 @@ final class HostServer {
 
         let sess = Session(channel: channel, clientName: cleanName, clientDeviceId: clientDeviceId, peerIP: ip, token: token, sessionBytes: sessionBytes, salt: salt, videoKey: videoKey, h2fKey: h2fKey, c2fKey: c2fKey, audioSendKey: audioSendKey, audioRecvKey: audioRecvKey, displays: displaysCopy, displayID: chosen.id)
         sess.input.setDisplayFrame(chosen.frame)
+        if let km = helloObj["keymap"] {
+            sess.input.setKeyMap(km)
+            dlog("keymap applied from hello")
+        }
 
         var displaysJSON: [[String: Any]] = []
         for (i, d) in displaysCopy.enumerated() {
@@ -655,6 +673,9 @@ final class HostServer {
                 if (obj["kind"] as? String) == "text", let text = obj["text"] as? String {
                     clipboard.applyRemoteText(text)
                 }
+            case "keymap":
+                sess.input.setKeyMap(obj["keymap"])
+                dlog("keymap updated")
             case "video_config":
                 var fw: Int? = nil
                 var fh: Int? = nil
@@ -720,15 +741,16 @@ final class HostServer {
         let cfg = makeConfig(for: d, quality: quality, fitW: fitW, fitH: fitH)
         let cur = capture.currentConfig
         if let c = cur, c.pixelWidth == cfg.pixelWidth, c.pixelHeight == cfg.pixelHeight, c.bitrate == cfg.bitrate, c.fps == cfg.fps, c.displayID == cfg.displayID {
-            dlog("video_config unchanged \(cfg.pixelWidth)x\(cfg.pixelHeight)@\(cfg.bitrate), skip restart")
+            dlog("video_config unchanged \(cfg.pixelWidth)x\(cfg.pixelHeight)@\(cfg.fps)fps/\(cfg.bitrate), skip restart")
             return
         }
         sess.input.setDisplayFrame(d.frame)
         sess.displayID = d.id
-        _ = sess.channel.sendJSON(["t": "video", "w": cfg.pixelWidth, "h": cfg.pixelHeight, "fps": cfg.fps])
+        // 先关闭旧视频流，再通知客户端重建连接，避免 resetStream 误关刚接入的新连接
         let old = sink.resetStream()
         if old >= 0 { close(old) }
-        dlog("video_config \(cfg.pixelWidth)x\(cfg.pixelHeight)@\(cfg.bitrate) q=\(quality)")
+        _ = sess.channel.sendJSON(["t": "video", "w": cfg.pixelWidth, "h": cfg.pixelHeight, "fps": cfg.fps])
+        dlog("video_config \(cfg.pixelWidth)x\(cfg.pixelHeight)@\(cfg.fps)fps/\(cfg.bitrate) q=\(quality)")
         capture.start(config: cfg) { [weak self] err in
             if let err = err {
                 self?.sendControl(["t": "error", "msg": "切换画面失败：\(err.localizedDescription)"])

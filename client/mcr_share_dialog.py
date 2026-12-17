@@ -31,6 +31,7 @@ STATUS_TEXT = {"sending": "发送中…", "sent": "已发出", "delivered": "已
 class ShareDialog(QDialog):
     sendText = Signal(str)
     sendFiles = Signal(list)
+    copyStarted = Signal()
 
     def __init__(self, parent, store):
         super().__init__(parent)
@@ -56,7 +57,7 @@ class ShareDialog(QDialog):
         self.open_btn.clicked.connect(self._open_folder)
         top.addWidget(self.open_btn)
         self.copy_btn = QPushButton("复制选中文字")
-        self.copy_btn.setToolTip("把选中的文字记录复制到剪贴板")
+        self.copy_btn.setToolTip("把选中的文字记录复制到 Windows 剪贴板（不参与 Mac / iPhone 剪贴板同步）")
         self.copy_btn.clicked.connect(self._copy_selected)
         top.addWidget(self.copy_btn)
         root.addLayout(top)
@@ -172,8 +173,10 @@ class ShareDialog(QDialog):
             return
         text = str(e.get("text", ""))
         if text:
+            # 先通知主窗口抑制本次剪贴板同步，再写入 Windows 剪贴板，避免互传文字进入 Mac / iPhone 剪贴板
+            self.copyStarted.emit()
             QGuiApplication.clipboard().setText(text)
-            self.hint_lbl.setText("已复制选中文字")
+            self.hint_lbl.setText("已复制选中文字（仅 Windows 本机）")
 
     def _send_text(self):
         if not self._online:

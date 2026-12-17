@@ -148,6 +148,69 @@ final class InputController {
     // 系统级修饰键状态（由本机通过 flagsChanged 事件合成）
     private var heldModifierFlags: CGEventFlags = []
 
+    // 可配置键位映射（由客户端下发）：修饰键目标 + 单键重映射
+    private var modFlags: [String: CGEventFlags] = [
+        "shift": .maskShift,
+        "ctrl": .maskCommand,
+        "alt": .maskAlternate,
+        "meta": .maskControl
+    ]
+    private var keyOverrides: [Int: Int] = [:]
+
+    private static func flag(for name: String) -> CGEventFlags? {
+        switch name {
+        case "cmd": return .maskCommand
+        case "ctrl": return .maskControl
+        case "opt": return .maskAlternate
+        case "shift": return .maskShift
+        case "none": return []
+        default: return nil
+        }
+    }
+
+    /// 应用客户端下发的键位映射：
+    /// {"mods": {"ctrl": "cmd", "alt": "opt", "meta": "ctrl"}, "keys": {"源 Qt 键值": 目标 Qt 键值}}
+    func setKeyMap(_ raw: Any?) {
+        var nextMods: [String: CGEventFlags] = [
+            "shift": .maskShift,
+            "ctrl": .maskCommand,
+            "alt": .maskAlternate,
+            "meta": .maskControl
+        ]
+        var nextKeys: [Int: Int] = [:]
+        if let d = raw as? [String: Any] {
+            if let mods = d["mods"] as? [String: Any] {
+                for k in ["ctrl", "alt", "meta"] {
+                    guard let s = mods[k] as? String, let f = Self.flag(for: s) else { continue }
+                    if s == "none" {
+                        nextMods.removeValue(forKey: k)
+                    } else {
+                        nextMods[k] = f
+                    }
+                }
+            }
+            if let keys = d["keys"] as? [String: Any] {
+                for (k, v) in keys {
+                    guard let src = Int(k) else { continue }
+                    let dst: Int?
+                    if let n = v as? NSNumber {
+                        dst = n.intValue
+                    } else if let s = v as? String {
+                        dst = Int(s)
+                    } else {
+                        dst = nil
+                    }
+                    guard let dst = dst, dst != src, Self.macKey(for: dst) != nil else { continue }
+                    nextKeys[src] = dst
+                }
+            }
+        }
+        lock.lock()
+        modFlags = nextMods
+        keyOverrides = nextKeys
+        lock.unlock()
+    }
+
     private static let modifierDefs: [(CGEventFlags, CGKeyCode)] = [
         (.maskShift, 0x38),     // left shift
         (.maskCommand, 0x37),   // left command
@@ -189,11 +252,26 @@ final class InputController {
         heldModifierFlags = []
     }
 
+    private func resolveMacKeyLocked(for qtKey: Int) -> Int? {
+        let mapped = keyOverrides[qtKey] ?? qtKey
+        return Self.macKey(for: mapped)
+    }
+
+    private func cgFlagsLocked(_ mods: [String]) -> CGEventFlags {
+        var f: CGEventFlags = []
+        for m in mods {
+            if let flag = modFlags[m] {
+                f.insert(flag)
+            }
+        }
+        return f
+    }
+
     func key(qtKey: Int, down: Bool, mods: [String]) {
-        guard let kc = Self.macKey(for: qtKey) else { return }
-        let flags = Self.cgFlags(mods)
         lock.lock()
         defer { lock.unlock() }
+        guard let kc = resolveMacKeyLocked(for: qtKey) else { return }
+        let flags = cgFlagsLocked(mods)
         if down {
             // 先显式按下修饰键（flagsChanged），再发送带 flags 的按键事件
             syncModifiers(to: flags)

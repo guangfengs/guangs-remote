@@ -343,11 +343,20 @@ class VideoWorker(threading.Thread):
                 while not self._stop_evt.is_set():
                     chunk = vr.recv_chunk()
                     self.store.add_bytes(len(chunk))
-                    # 同一批数据里若解码出多帧，只转换最新一帧，减少 Windows 端转换与内存分配开销
+                    chunks = [chunk]
+                    # 如果套接字上已经有后续帧到达，一并取出解码，但只把最新一帧转换为 QImage，
+                    # 避免稍慢时还浪费时间转换马上会被覆盖的旧帧（减少延迟继续累积）
+                    for _ in range(15):
+                        if not vr.has_pending(0.0):
+                            break
+                        more = vr.recv_chunk()
+                        self.store.add_bytes(len(more))
+                        chunks.append(more)
                     last_frame = None
-                    for packet in codec.parse(chunk):
-                        for frame in codec.decode(packet):
-                            last_frame = frame
+                    for c in chunks:
+                        for packet in codec.parse(c):
+                            for frame in codec.decode(packet):
+                                last_frame = frame
                     if last_frame is not None:
                         arr = last_frame.to_ndarray(format="bgra")
                         h, w = arr.shape[0], arr.shape[1]

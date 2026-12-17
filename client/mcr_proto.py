@@ -4,6 +4,7 @@ import hmac
 import ipaddress
 import json
 import os
+import select
 import socket
 import struct
 import threading
@@ -337,6 +338,14 @@ class VideoReceiver:
 
     def recv_chunk(self) -> bytes:
         return self.stream.recv_frame()
+
+    def has_pending(self, timeout: float = 0.0) -> bool:
+        """套接字上是否已有可读数据（用于把已到达的旧帧一起取出、只转换最新一帧）。"""
+        try:
+            r, _, _ = select.select([self.sock], [], [], timeout)
+            return bool(r)
+        except (OSError, ValueError):
+            return False
 
     def close(self) -> None:
         self._close_sock()

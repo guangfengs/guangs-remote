@@ -9,7 +9,7 @@ import time
 import uuid
 
 from PySide6.QtCore import QBuffer, QEvent, QIODevice, QMimeData, QPoint, QPointF, QRectF, QSettings, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QAction, QColor, QCursor, QFont, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -319,8 +319,11 @@ class VideoWidget(QWidget):
         self.ctrl.send_input({"t": "mm", "x": n[0], "y": n[1]})
 
     def mouseMoveEvent(self, ev):
+        pos = ev.position()
+        cb = getattr(self.ctrl, "_on_video_pointer_move", None)
+        if cb is not None:
+            cb(pos)
         if self.ctrl.connected:
-            pos = ev.position()
             old = self._mouse_pos
             self._mouse_pos = pos
             # 只重绘旧/新光标小区域，避免鼠标移动时重绘整幅远端画面
@@ -1744,6 +1747,13 @@ class MainWindow(QMainWindow):
         ov.adjustSize()
         ov.hide()
         self._fs_overlay = ov
+        self._fs_overlay_timer = QTimer(self)
+        self._fs_overlay_timer.setSingleShot(True)
+        self._fs_overlay_timer.timeout.connect(self._on_fs_overlay_timeout)
+
+    FS_OVERLAY_AUTOHIDE_MS = 2600
+    FS_OVERLAY_HOT_W = 300
+    FS_OVERLAY_HOT_H = 92
 
     def _position_fs_overlay(self):
         ov = getattr(self, "_fs_overlay", None)
@@ -1754,6 +1764,59 @@ class MainWindow(QMainWindow):
         ov.move(x, 14)
         ov.raise_()
 
+    def _show_fs_overlay(self, auto_hide_ms=None):
+        ov = getattr(self, "_fs_overlay", None)
+        timer = getattr(self, "_fs_overlay_timer", None)
+        if ov is None or timer is None or not self.isFullScreen():
+            return
+        if not ov.isVisible():
+            self._position_fs_overlay()
+            ov.show()
+            ov.raise_()
+        if auto_hide_ms is not None:
+            timer.start(int(auto_hide_ms))
+
+    def _hide_fs_overlay(self):
+        timer = getattr(self, "_fs_overlay_timer", None)
+        if timer is not None:
+            timer.stop()
+        ov = getattr(self, "_fs_overlay", None)
+        if ov is not None:
+            ov.hide()
+
+    def _fs_overlay_hot(self, pos):
+        """鼠标位置（video 坐标）是否在全屏退出悬浮层的热区：右上角区域或悬浮层本身。"""
+        ov = getattr(self, "_fs_overlay", None)
+        if ov is None or pos.x() < 0 or pos.y() < 0 or pos.x() > self.video.width() or pos.y() > self.video.height():
+            return False
+        if ov.isVisible() and QRectF(ov.geometry().adjusted(-8, -8, 8, 8)).contains(pos):
+            return True
+        return pos.x() >= self.video.width() - self.FS_OVERLAY_HOT_W and pos.y() <= self.FS_OVERLAY_HOT_H
+
+    def _on_video_pointer_move(self, pos):
+        if not self.isFullScreen():
+            return
+        ov = getattr(self, "_fs_overlay", None)
+        timer = getattr(self, "_fs_overlay_timer", None)
+        if ov is None or timer is None:
+            return
+        if self._fs_overlay_hot(pos):
+            # 划过右上角热区时显示，并重新计时自动隐藏
+            self._show_fs_overlay(self.FS_OVERLAY_AUTOHIDE_MS)
+        elif ov.isVisible() and timer.isActive() and timer.remainingTime() > 650:
+            # 离开热区后很快自动收起
+            timer.start(650)
+
+    def _on_fs_overlay_timeout(self):
+        ov = getattr(self, "_fs_overlay", None)
+        if ov is not None and self.isFullScreen():
+            # 鼠标正停在悬浮层上（准备点击按钮）时保持可见，避免点不到
+            p = self.video.mapFromGlobal(QCursor.pos())
+            if ov.geometry().adjusted(-4, -4, 4, 4).contains(p):
+                self._fs_overlay_timer.start(1200)
+                return
+        self._hide_fs_overlay()
+
     def _set_fullscreen_chrome(self, visible):
         self._toolbar.setVisible(visible)
         sb = self.statusBar()
@@ -1762,11 +1825,11 @@ class MainWindow(QMainWindow):
         ov = getattr(self, "_fs_overlay", None)
         if ov is not None:
             if visible:
-                ov.hide()
+                self._hide_fs_overlay()
             else:
+                # 进入全屏先短暂显示约 2.6 秒提示位置，之后自动隐藏，划过右上角热区才再出现
                 self._position_fs_overlay()
-                ov.show()
-                ov.raise_()
+                self._show_fs_overlay(self.FS_OVERLAY_AUTOHIDE_MS)
 
     def toggle_fullscreen(self):
         if self.isFullScreen():

@@ -155,6 +155,17 @@ check("全屏时右上角悬浮层可见", ov.isVisible() and ov.parent() is vid
 geom = ov.geometry()
 check("悬浮层位于右上角", 0 < geom.y() <= 24 and abs(video.width() - geom.x() - ov.width() - 16) <= 2, (geom, video.width()))
 check("F11 不转发给远端", not any(m.get("t") == "key" for m in captured), captured)
+
+# 悬浮层自动隐藏；鼠标划过右上角热区才重新出现
+pump(2800)
+check("全屏悬浮层自动隐藏", not ov.isVisible())
+QTest.mouseMove(video, QPoint(video.width() - 80, 30))
+pump(120)
+check("鼠标划过右上角热区显示悬浮层", ov.isVisible())
+QTest.mouseMove(video, QPoint(200, 300))
+pump(950)
+check("鼠标移开后悬浮层再次自动隐藏", not ov.isVisible())
+
 QTest.keyClick(video, Qt.Key_F11)
 pump(120)
 check("再按 F11 退出全屏并隐藏悬浮层", (not win.isFullScreen()) and (not ov.isVisible()))

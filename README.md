@@ -47,9 +47,9 @@
 - 窗口关闭最小化到托盘，托盘右键可连接 · 断开 · 退出
 
 **安全**
-- 新设备首次连接时，Mac 端显示 6 位配对码，在 Windows 端输入后完成配对；已配对设备再次连接免配对码（每次连接需确认默认开启）
-- **配对信息持久保留**：双方的设备 ID 与配对密钥写入本机文件（0600 权限），重启客户端或被控端后仍然免配对码直连；凭据文件损坏时会先备份为 `.corrupt` 再重建，不会静默覆盖
-- X25519 ECDH 握手 + HKDF-SHA256 派生会话密钥，控制 / 视频 / 文件 / 音频通道全部使用 ChaCha20-Poly1305 加密；每条辅助连接再派生独立密钥，避免 nonce 复用
+- 新设备首次连接时，Mac 和 Windows 两端各自根据本次握手密钥算出同一组 6 位数字（SAS），核对一致后两端分别点「允许连接」/「数字一致，继续」完成配对；已配对设备再次连接免确认（每次连接需确认默认开启）
+- **配对信息持久保留**：双方的设备 ID 与配对密钥写入本机文件（Mac 端权限 0600；Windows 端用系统 DPAPI 加密后保存，依赖当前用户凭据），重启客户端或被控端后仍然免确认直连；凭据文件损坏时会先备份为 `.corrupt` 再重建，不会静默覆盖
+- X25519 ECDH 握手 + HKDF-SHA256 派生会话密钥，控制 / 视频 / 文件 / 音频通道全部使用 ChaCha20-Poly1305 加密；每条辅助连接再派生独立密钥，避免 nonce 复用；辅助通道连接前用会话派生的独立认证密钥做 HMAC 挑战应答，不再在网络上传输可重放的明文 token
 - 客户端会校验被控端的 HMAC 证明（`host_proof`），防止局域网内冒充被控端
 
 ## 目录结构
@@ -119,7 +119,7 @@
 1. 安装 Python 3.12（64 位，安装时勾选 **Add python.exe to PATH**）。
 2. 把 `client/` 整个文件夹（`assets/` 可一并放在同级，或用方式 B 打包进去）复制到 Windows，双击 `run.bat`。首次运行会自动创建 `.venv` 并通过清华镜像安装依赖（约 1–3 分钟，失败时自动改用官方源重试）。如果程序刚启动就退出，`run.bat` 会自动改用控制台方式重跑并停住显示错误信息；也可以直接双击 `run_debug.bat` 查看详细日志。
 3. 在顶部「发现设备」下拉框里选择自动搜索到的 Mac；或者手动在「Mac 地址」填入 Mac 菜单栏显示的地址（如 `192.168.1.20:47800`），点「连接」。
-4. 首次连接时，Mac 菜单栏会弹出带 6 位配对码的请求，在 Windows 客户端输入该配对码即可完成配对；之后同一台 Windows 再连接无需再输。
+4. 首次连接时，Mac 会弹出「配对确认」窗口并显示 6 位数字，Windows 客户端也会弹出同一组数字；核对两端一致后，分别在 Windows 点「数字一致，继续」、在 Mac 点「允许连接」完成配对（数字不一致请点取消 / 拒绝）。之后同一台 Windows 再连接无需再确认。
 
 **方式 B：打包成单个 exe（在 Windows 上执行）**
 
@@ -137,25 +137,28 @@
 - **剪贴板**：文字 / 图片 / 文件 / 文件夹自动双向同步。Windows 复制 → Mac 直接 Cmd+V；Mac 复制 → Windows 直接 Ctrl+V。Mac 端落地位置为 `~/Library/Caches/MCodeRemote/Clipboard/<uuid>/`，Windows 端为临时目录（自动清理）。Windows → Mac 的自动剪贴板写入只在本机生效，不参与 iPhone 通用剪贴板（避免频繁触发 iPhone 的「从这台电脑粘贴」提示）；Mac 自己按 Cmd+C 和 iPhone 上复制仍会照常经系统通用剪贴板互通。互传内容不会写入共享剪贴板。
 - **互传**：点击 Windows 工具栏的「互传」按钮（或 Mac 菜单栏「打开互传窗口（文件 / 文字）…」）打开互传窗口，两端都可发送文字（支持多行，Ctrl+Enter 发送）、文件和文件夹；记录列表显示方向、时间与状态（发送中… / 已发出 / 已送达 / 发送失败）。收到的文字按条保存为 `texts/年-月-日-时间-随机.txt`，文件保存到 `files/`（同名自动改名为 `名字 (1).ext`），窗口里的「打开保存文件夹」可直接打开存储位置。保存目录：Mac 为 `~/Library/Application Support/MCodeRemote/share/`，Windows 为 `%APPDATA%\MCodeRemote\share\`。互传独立于剪贴板同步，关闭剪贴板同步后仍可正常使用。
 - **声音**：勾选「Mac 声音」把 Mac 的系统声音传回 Windows 播放；勾选「麦克风」把 Windows 麦克风的声音送到 Mac 播放。若 Windows 电脑没有麦克风输入设备，「麦克风」勾选框会自动置灰。
-- **画质 / 显示器**：工具栏可切换六档画质与显示器，F11 全屏。默认「均衡 1600·24fps」；如果 Windows 电脑仍然卡或发热，优先选「省流 960·15fps」或「流畅 1280·20fps」，画质下拉框的提示会显示当前实际编码分辨率和帧率。窗口隐藏到托盘或最小化时会自动暂停视频解码，恢复窗口后自动继续。
+- **画质 / 显示器**：工具栏可切换六档画质与显示器，F11 全屏（全屏时自动隐藏工具栏和状态栏，再按 F11 退出）。默认「均衡 1600·24fps」；如果 Windows 电脑仍然卡或发热，优先选「省流 960·15fps」或「流畅 1280·20fps」，画质下拉框的提示会显示当前实际编码分辨率和帧率。窗口隐藏到托盘或最小化时会自动暂停视频解码，恢复窗口后自动继续。
 - **自动重连**：连接意外中断后状态栏会显示「连接中断，x 秒后自动重连…」，重连间隔逐步退避（0.6s → 1.2s → 2s → 3s → 5s → 8s），最多次数 30 次；被 Mac 端主动断开、或用户自己点「断开」时不会重连。
-- **托盘**：关闭窗口会最小化到托盘；托盘图标右键可显示主窗口、连接 / 断开、退出。地址、画质、键位映射、滚轮反向、声音开关等设置会自动记住。
-- **发现设备**：启动后自动搜索，每 4 秒刷新一次，也可点「搜索」手动广播；发现列表里已配对设备标注「已配对」，新设备标注「新设备 · 需配对码」，选中即填入地址并尝试连接。
+- **托盘**：关闭窗口会最小化到托盘；托盘图标右键可显示主窗口、连接 / 断开、退出。地址、画质、键位映射、滚轮反向、剪贴板与声音开关等设置会自动记住。
+- **发现设备**：启动后自动搜索，每 4 秒刷新一次，也可点「搜索」手动广播；发现列表里已配对设备标注「已配对」，新设备标注「新设备 · 需确认」，选中即填入地址并尝试连接。
 
 ## 安全说明（请务必阅读）
 
 - 无云端中转，数据只在局域网内直连。握手使用 X25519 ECDH → HKDF-SHA256 派生会话密钥，控制 / 视频 / 文件 / 音频通道全部使用 ChaCha20-Poly1305 加密（每条消息带单调递增计数器 nonce）。
-- 设备配对：首次连接时被控端生成 6 位配对码并弹窗显示 120 秒，输入错误最多 3 次；配对成功后双方保存设备级长期密钥，下次握手用 HMAC 证明身份（`mcr-client-v1` / `mcr-host-v1` 绑定双方随机数），不传输原始密钥。
+- 设备配对（协议 v3）：首次连接时双方各自用本次握手会话密钥派生 6 位 SAS 数字（HKDF `pair-sas`，不在网络上传输），两端核对一致并分别确认后完成配对（120 秒内有效）；配对成功后双方保存设备级长期密钥，下次握手用 HMAC 证明身份（`mcr-client-v1` / `mcr-host-v1` 绑定双方随机数），不传输原始密钥。客户端与被控端需同为 v3 版本，旧版客户端会被明确提示「被控端版本过旧」。
 - 端口：`47800` 控制、`47801` 视频、`47802` 文件、`47803` 音频，`47899/UDP` 用于局域网设备发现。Mac 防火墙首次可能询问是否允许传入连接，请选择允许。
 - 如实说明的限制：
   - 被控端监听 `0.0.0.0`（所有本机接口），**没有 IP 白名单**：同一局域网内任何设备都能发起连接请求。
-  - 准入门槛靠「每次连接需确认」（默认开启）：新设备必须输入 Mac 上显示的 6 位配对码才能配对，配对成功后该设备会保存密钥、之后免码连接。**关闭「每次连接需确认」后，局域网内任何设备都能直接连上来**——请不要关闭，或只在可信网络短暂使用。
+  - 配对采用 SAS 数字比对（不是 PAKE）：若存在主动中间人，两端各自与中间人握手会得到不同的会话密钥，屏幕上的 6 位数字大概率不一致（两端恰好算出同一数字的概率约为百万分之一）。请务必先核对两端数字一致再点确认；不要在公共 Wi-Fi 下配对或关闭「每次连接需确认」。
+  - 同一个被控端同一时刻只处理一个配对请求，配对结束后同一 IP 有 3 秒冷却，避免配对弹窗被并发连接刷屏；默认调试日志不记录 SAS（自动化测试需显式设置 `MCR_TEST_PAIR_CODE_LOG=1` 才输出 `sas=`，测试用 `MCR_TEST_AUTO_ALLOW_PAIRING=1` 自动放行被控端确认，正式运行不要设置这两个变量）。
+  - 上传配额：单次上传最多 4 GB、5000 个文件，并要求磁盘至少保留 256 MB 空闲空间；剪贴板临时文件保留 3 天，并每 6 小时清理一次。
+  - 准入门槛靠「每次连接需确认」（默认开启）：新设备必须在 Windows 与 Mac 两端核对同一组 6 位数字并分别确认才能配对，配对成功后该设备会保存密钥、之后免确认连接。**关闭「每次连接需确认」后，局域网内任何设备都能直接连上来**——请不要关闭，或只在可信网络短暂使用。
   - 不支持跨公网 / 内网穿透，仅建议在家庭 / 个人可信局域网使用；公共 Wi-Fi 下请退出被控端。
-  - 已配对设备密钥保存在本机（Mac：`~/Library/Application Support/MCodeRemote/trusted_devices.json`，Windows：`%APPDATA%\MCodeRemote\devices.json` 或 `~/Library/Application Support/MCodeRemote/devices.json`），文件权限 0600，重启后保留；不再信任某台设备时在 Mac 菜单里点「清除所有已配对设备」。互传接收的文件与文字存放在 `MCodeRemote/share/`（Mac 为 Application Support，Windows 为 `%APPDATA%`），同样每一条单独保存，不会被覆盖。
+  - 已配对设备密钥保存在本机（Mac：`~/Library/Application Support/MCodeRemote/trusted_devices.json`（权限 0600），Windows：`%APPDATA%\MCodeRemote\devices.json`（已配对密钥用系统 DPAPI 加密保存，旧版明文文件在加载时自动迁移；文件本身依赖用户目录 ACL）或 `~/Library/Application Support/MCodeRemote/devices.json`），重启后保留；不再信任某台设备时在 Mac 菜单里点「清除所有已配对设备」。互传接收的文件与文字存放在 `MCodeRemote/share/`（Mac 为 Application Support，Windows 为 `%APPDATA%`），同样每一条单独保存，不会被覆盖。
 
 ## 已知限制
 
-本项目主要在 Mac 上开发。Mac 被控端已在真机做过端到端实测（原画捕获、键鼠真实注入、剪贴板文字 / 图片 / 文件双向、Mac 系统声音回传、Windows 麦克风 PCM 播放到 Mac、配对码流程、断线自动重连、Mac 端主动断开、跨重启配对保留、互传双向文字/文件/文件夹等）。
+本项目主要在 Mac 上开发。Mac 被控端已在真机做过端到端实测（原画捕获、键鼠真实注入、剪贴板文字 / 图片 / 文件双向、Mac 系统声音回传、Windows 麦克风 PCM 播放到 Mac、SAS 数字比对配对流程、断线自动重连、Mac 端主动断开、跨重启配对保留、互传双向文字/文件/文件夹等）。
 
 **Windows 真机尚未完整实测**（目前只验证了 win_amd64 依赖 wheel 解析、离屏 GUI 冒烟测试与协议层测试），以下行为可能需要真实 Windows 环境继续确认：
 
@@ -165,6 +168,8 @@
 - Windows 真机上的自定义键位注入效果与 CPU / 内存占用数值（Mac 端映射逻辑与协议下发已通过隔离测试，Windows 渲染优化与画质切换已通过离屏测试，但未在真实 Windows 电脑上测量占用）；
 - Windows 端麦克风采集与播放的设备兼容性（开发机没有麦克风输入设备，只验证了无设备时的置灰逻辑与合成 PCM 的协议链路）；
 - Windows 真机上的互传文件夹选择对话框、接收路径 `%APPDATA%\MCodeRemote\share` 与资源管理器打开行为（协议与离屏 GUI 已通过测试）；
+- Windows 端 DPAPI 加密已配对密钥及旧明文自动迁移（macOS 上无法调用 DPAPI，仅验证了非 Windows 路径不回归，Windows 分支需真机确认）；
+- Windows 下接收文件的非法文件名净化、保留设备名（CON / NUL / COM1 等）加前缀与大小写不敏感去重（单元测试在 macOS 上按 Windows 规则覆盖，未在真实 Windows NTFS 上端到端验证）；
 - Mac 端用 BlackHole 虚拟声卡接收 Windows 麦克风的选项（开发机未安装 BlackHole，代码路径未实测，默认走系统默认输出）；
 - `client/build_exe.bat` 打包出的 exe（脚本按 PyInstaller 官方写法编写，但本机没有 Windows / PyInstaller，未实际打包验证）。
 
@@ -176,7 +181,7 @@
 
 ## 开发与调试
 
-- **重新部署被控端**：`(cd host && ./deploy.sh)` 会编译并安装到 `/Applications` 后启动。签名身份变化后如权限失效，可执行：
+- **重新部署被控端**：`(cd host && ./deploy.sh)` 会编译并安装到 `/Applications` 后启动。若本机还没有导入固定签名证书，`build.sh` 会从 `signing/mcr.p12` 导入，密码通过环境变量 `MCR_P12_PASS` 或本地被忽略的 `host/signing/p12.pass` 提供（都不提供时跳过导入并回退 ad-hoc 签名）。签名身份变化后如权限失效，可执行：
   ```bash
   tccutil reset Accessibility com.mcode.remotehost
   tccutil reset ScreenCapture com.mcode.remotehost
@@ -196,7 +201,8 @@
   ```
 - **测试（使用隔离端口与数据目录，不会动正式配对/互传记录）**：
   - GUI 冒烟（需被控端以 `MCR_AUTO_APPROVE=1` 运行）：`QT_QPA_PLATFORM=offscreen MCR_TEST_HOST=127.0.0.1:47910 client/.venv/bin/python tests/gui_smoke.py`
-  - 跨重启配对保留：`MCR_TEST_PORT=47900 MCR_TEST_DATA_DIR=/tmp/mcr_pair_persist_data client/.venv/bin/python tests/pair_persist_test.py`
+  - 跨重启配对保留：`MCR_TEST_PORT=47900 MCR_TEST_DATA_DIR=/tmp/mcr_pair_persist_data client/.venv/bin/python tests/pair_persist_test.py`（测试自身会设置 `MCR_TEST_AUTO_ALLOW_PAIRING=1` 与 `MCR_TEST_PAIR_CODE_LOG=1` 并断言两端 SAS 一致；三个 GUI 测试都使用隔离的 QSettings 文件，不会读写正式设置）
+  - Windows 文件名净化单测：`client/.venv/bin/python tests/filename_test.py`
   - 互传端到端（文字按条保存 / 文件 / 文件夹 / 双向 / 重名 / 异常上传）：`MCR_TEST_PORT=47910 MCR_TEST_DATA_DIR=/tmp/mcr_share_test_data client/.venv/bin/python tests/share_test.py`
   - 测试用 `MCR_DATA_DIR` 可把被控端/客户端的设备记录、互传历史重定向到临时目录；`MCR_TEST_SHARE_HOOK` 仅测试互传接口用（轮询一个 JSON 文件触发 Mac → Windows 发送）。
 - **客户端测试钩子环境变量**：`MCR_AUTOCONNECT=地址:端口`（启动后自动连接）、`MCR_TEST_SHOT=路径`（窗口截图）、`MCR_TEST_QUIT=秒`（延时退出）。

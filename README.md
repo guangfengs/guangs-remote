@@ -8,6 +8,15 @@
 
 <p align="center"><b>Windows 主控 → Mac 被控 · 局域网直连远程桌面</b></p>
 
+<p align="center">
+  <img src="docs/screenshots/client_connected.png" width="860" alt="guang's 远程 Windows 客户端已连接 Mac 桌面：实时画面、画质切换、剪贴板与声音开关">
+</p>
+<p align="center">
+  <img src="docs/screenshots/client_idle.png" width="420" alt="guang's 远程 Windows 客户端主界面">
+</p>
+
+**English** — *guang's Remote* is an open-source, self-hosted **LAN remote desktop** tool that lets you **control a Mac from Windows**: low-latency **H.264** screen sharing (ScreenCaptureKit + VideoToolbox), keyboard and mouse control, bidirectional **clipboard** sync (text / images / files), **two-way audio**, 6-digit pairing, UDP auto-discovery, automatic reconnect, and end-to-end **ChaCha20-Poly1305 encryption** — no cloud server required.
+
 ---
 
 个人自用的局域网远程桌面工具（与网易 / UU 远程官方无任何关联）：在 Windows 上操作同一局域网里的 Mac。Mac 端是 Swift 原生 App（ScreenCaptureKit 捕获 + VideoToolbox H.264 硬件编码），Windows 端是 Python + PySide6 桌面客户端，全程局域网直连、端到端加密、不经过任何云端服务器。
@@ -65,6 +74,7 @@
 │   ├── mcr_log.py         # 滚动日志
 │   └── requirements.txt
 ├── assets/                # 图标、Logo、托盘图
+├── docs/screenshots/      # README 展示截图
 ├── tests/gui_smoke.py     # 离屏 GUI 冒烟测试（开发用）
 └── tools/make_icons.py    # 图标生成脚本
 ```

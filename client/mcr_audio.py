@@ -277,12 +277,12 @@ class AudioWorker(threading.Thread):
     CHUNK = int(RATE * FRAME_BYTES * 0.02)  # 20ms = 3840 字节
     MIC_MAX = int(RATE * FRAME_BYTES * 0.3)
 
-    def __init__(self, bridge, host: str, port: int, token: bytes, send_key: bytes, recv_key: bytes, play_buffer: AudioBuffer):
+    def __init__(self, bridge, host: str, port: int, auth_key: bytes, send_key: bytes, recv_key: bytes, play_buffer: AudioBuffer):
         super().__init__(daemon=True, name="mcr.audio")
         self.bridge = bridge
         self.host = host
         self.port = port
-        self.token = token
+        self.auth_key = auth_key
         self.send_key = send_key
         self.recv_key = recv_key
         self.play_buffer = play_buffer
@@ -314,7 +314,7 @@ class AudioWorker(threading.Thread):
 
     def run(self):
         try:
-            ac = AudioChannel(self.host, self.port, self.token, self.send_key, self.recv_key)
+            ac = AudioChannel(self.host, self.port, self.auth_key, self.send_key, self.recv_key)
         except Exception as exc:  # noqa: BLE001
             log.warning("audio channel connect failed: %s", exc)
             if not self._stop_evt.is_set():

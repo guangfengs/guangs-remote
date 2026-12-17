@@ -35,6 +35,15 @@ def host_proof(secret: bytes, nonces: bytes) -> str:
     return hmac_hex(secret, b"mcr-host-v1" + nonces)
 
 
+def pair_sas(session_bytes: bytes, salt: bytes) -> str:
+    """由本次握手的会话密钥派生的 6 位短认证数字（SAS）。
+
+    两端各自计算并显示；若存在中间人，两侧会话密钥不同，显示的数字大概率不一致。
+    """
+    raw = derive_key(session_bytes, salt, "pair-sas")
+    return f"{int.from_bytes(raw[:4], 'big') % 1_000_000:06d}"
+
+
 class ChannelClosed(Exception):
     pass
 
@@ -124,7 +133,7 @@ def tcp_connect(host: str, port: int, timeout: float = 8.0) -> socket.socket:
 
 
 def open_control(host: str, port: int, name: str, device_id: str = "", secret_lookup=None, quality: str = "native", fit=None, keymap=None):
-    """连接控制端口并完成 v2 握手，发送 hello。
+    """连接控制端口并完成 v3 握手，发送 hello。
 
     返回 (SecureChannel, info)。info 包含：
       client_nonce, host_nonce, salt, secret(字节或 None), host_device_id, host_name
@@ -150,7 +159,7 @@ def open_control(host: str, port: int, name: str, device_id: str = "", secret_lo
         secret = None
         if secret_lookup is not None and host_device_id:
             secret = secret_lookup(host_device_id)
-        hello = {"t": "hello", "name": name[:60], "version": 2, "device": device_id, "quality": quality}
+        hello = {"t": "hello", "name": name[:60], "version": 3, "device": device_id, "quality": quality}
         if fit:
             hello["fit"] = [int(fit[0]), int(fit[1])]
         if keymap:
@@ -183,8 +192,9 @@ def finalize_welcome(welcome: dict, info: dict):
             "denied": "被控端拒绝了连接",
             "busy": "被控端正被其他设备控制",
             "no-display": "被控端没有可用的显示器",
-            "pair-timeout": "配对超时（6 位配对码 2 分钟内未输入）",
-            "pair-failed": "配对码错误次数过多，连接已拒绝",
+            "pair-timeout": "配对超时（2 分钟内未在两端确认数字）",
+            "pair-busy": "被控端正在处理另一个配对请求，请稍后再试",
+            "version": "被控端版本过旧，请先更新 Mac 被控端再配对",
         }.get(reason, f"连接被拒绝（{reason}）"))
     session_bytes = info["session_bytes"]
     salt = info["salt"]
@@ -209,12 +219,15 @@ def finalize_welcome(welcome: dict, info: dict):
     keys = {
         "session_bytes": session_bytes,
         "salt": salt,
-        "token": bytes.fromhex(welcome.get("token", "")),
         "video_key": derive_key(session_bytes, salt, "video-h2c"),
         "h2f_key": derive_key(session_bytes, salt, "file-h2c"),
         "c2f_key": derive_key(session_bytes, salt, "file-c2h"),
         "audio_send_key": derive_key(session_bytes, salt, "audio-c2h"),
         "audio_recv_key": derive_key(session_bytes, salt, "audio-h2c"),
+        # 辅助通道认证密钥：用于挑战应答，不再在网络上传输可重放的会话 token
+        "video_auth_key": derive_key(session_bytes, salt, "video-auth"),
+        "audio_auth_key": derive_key(session_bytes, salt, "audio-auth"),
+        "file_auth_key": derive_key(session_bytes, salt, "file-auth"),
     }
     return keys, (pair_secret_hex if new_secret is not None else None)
 
@@ -225,8 +238,12 @@ def client_handshake(host: str, port: int, name: str):
     while True:
         msg = ch.recv_json()
         if msg.get("t") == "pair":
+            try:
+                ch.send_json({"t": "pair_cancel"})
+            except Exception:  # noqa: BLE001
+                pass
             ch.close()
-            raise ChannelClosed("被控端需要输入 6 位配对码（请使用客户端界面连接）")
+            raise ChannelClosed("被控端要求核对配对数字（请使用客户端界面连接）")
         if msg.get("t") == "welcome":
             keys, _ = finalize_welcome(msg, info)
             return ch, msg, keys
@@ -266,14 +283,31 @@ class EncryptedStream:
                 raise ChannelClosed("解密失败") from exc
 
 
+def aux_handshake(sock: socket.socket, magic: bytes, auth_key: bytes) -> bytes:
+    """辅助通道挑战应答认证，成功返回 conn_salt。
+
+    客户端先发 magic+clientNonce，被控端回 connSalt，客户端回 MAC，
+    被控端再回 MAC 证明自己也知道 auth_key；攻击者无法重放旧握手或冒充任一端。
+    """
+    client_nonce = os.urandom(16)
+    sock.sendall(magic + client_nonce)
+    conn_salt = _recv_exact_buf(sock, bytearray(), 16)
+    client_mac = hmac.new(auth_key, magic + client_nonce + conn_salt, hashlib.sha256).digest()
+    sock.sendall(client_mac)
+    host_mac = _recv_exact_buf(sock, bytearray(), 32)
+    expect = hmac.new(auth_key, magic + conn_salt + client_nonce, hashlib.sha256).digest()
+    if not hmac.compare_digest(host_mac, expect):
+        raise ChannelClosed("被控端辅助通道身份校验失败")
+    return conn_salt
+
+
 class VideoReceiver:
     """连接被控端视频端口并逐块解密 H.264 Annex-B 数据。每条连接使用独立派生密钥。"""
 
-    def __init__(self, host: str, port: int, token: bytes, key: bytes):
+    def __init__(self, host: str, port: int, auth_key: bytes, key: bytes):
         self.sock = tcp_connect(host, port)
         try:
-            self.sock.sendall(b"MCV1" + token)
-            conn_salt = _recv_exact_buf(self.sock, bytearray(), 16)
+            conn_salt = aux_handshake(self.sock, b"MCV1", auth_key)
             conn_key = derive_key(key, conn_salt, "video-conn")
             self.stream = EncryptedStream(self.sock, conn_key)
         except Exception:
@@ -300,11 +334,10 @@ class VideoReceiver:
 class FileChannel:
     """文件通道：双向加密帧；J=JSON 控制帧，D=二进制数据块。每条连接使用独立派生密钥。"""
 
-    def __init__(self, host: str, port: int, token: bytes, send_key: bytes, recv_key: bytes):
+    def __init__(self, host: str, port: int, auth_key: bytes, send_key: bytes, recv_key: bytes):
         self.sock = tcp_connect(host, port, timeout=10.0)
         try:
-            self.sock.sendall(b"MCF1" + token)
-            conn_salt = _recv_exact_buf(self.sock, bytearray(), 16)
+            conn_salt = aux_handshake(self.sock, b"MCF1", auth_key)
             self.sender = EncryptedStream(self.sock, derive_key(send_key, conn_salt, "file-c2h-conn"))
             self.receiver = EncryptedStream(self.sock, derive_key(recv_key, conn_salt, "file-h2c-conn"))
         except Exception:
@@ -344,11 +377,10 @@ class FileChannel:
 class AudioChannel:
     """音频通道（双向）：SecureChannel，发送=麦克风 PCM，接收=被控端系统声音 PCM。"""
 
-    def __init__(self, host: str, port: int, token: bytes, send_key: bytes, recv_key: bytes):
+    def __init__(self, host: str, port: int, auth_key: bytes, send_key: bytes, recv_key: bytes):
         self.sock = tcp_connect(host, port)
         try:
-            self.sock.sendall(b"MCA1" + token)
-            conn_salt = _recv_exact_buf(self.sock, bytearray(), 16)
+            conn_salt = aux_handshake(self.sock, b"MCA1", auth_key)
             sk = derive_key(send_key, conn_salt, "audio-c2h-conn")
             rk = derive_key(recv_key, conn_salt, "audio-h2c-conn")
             self.ch = SecureChannel(self.sock, sk, rk)
@@ -367,6 +399,53 @@ class AudioChannel:
 
     def close(self) -> None:
         self.ch.close()
+
+
+_WIN_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+_WIN_BAD_CHARS = set('<>:"/\\|?*')
+
+
+def sanitize_filename(name: str, windows: bool = False) -> str:
+    """净化单个文件/目录名（去掉 NUL；windows=True 时同时满足 Windows 命名规则）。"""
+    name = name.replace("\x00", "")
+    if windows:
+        name = "".join("_" if ch in _WIN_BAD_CHARS or ord(ch) < 32 else ch for ch in name)
+        # Windows 会静默去掉末尾的点和空格，可能与其他文件撞名
+        name = name.rstrip(" .")
+        if not name:
+            name = "file"
+        if name.split(".", 1)[0].upper() in _WIN_RESERVED_NAMES:
+            name = "_" + name
+    else:
+        name = name.replace("/", "_")
+        if name in ("", ".", ".."):
+            name = "file"
+    # 限制单段长度（按 UTF-8 字节计，尽量保留扩展名）
+    if len(name.encode("utf-8")) > 240:
+        root, ext = os.path.splitext(name)
+        ext_bytes = ext.encode("utf-8")
+        if len(ext_bytes) > 40:
+            ext, ext_bytes = "", b""
+        budget = max(1, 240 - len(ext_bytes))
+        stem = root.encode("utf-8")[:budget].decode("utf-8", "ignore") or "file"
+        name = stem + ext
+    return name
+
+
+def unique_rel_path(parts, used, case_insensitive: bool = False):
+    """在同一批接收文件内避免重名覆盖（如 "a.txt" → "a (2).txt"）；记录到 used。"""
+    base = list(parts)
+    root, ext = os.path.splitext(base[-1])
+    n = 1
+    while True:
+        key = "/".join(base)
+        if case_insensitive:
+            key = key.lower()
+        if key not in used:
+            used.add(key)
+            return base
+        n += 1
+        base = parts[:-1] + [f"{root} ({n}){ext}"]
 
 
 def sanitize_rel_path(rel: str):

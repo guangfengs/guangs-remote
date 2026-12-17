@@ -21,7 +21,10 @@ from mcr_proto import (
     VideoReceiver,
     finalize_welcome,
     open_control,
+    pair_sas,
+    sanitize_filename,
     sanitize_rel_path,
+    unique_rel_path,
 )
 
 log = logging.getLogger("mcr.workers")
@@ -33,7 +36,7 @@ class Bridge(QObject):
     connected = Signal(dict)
     connectFailed = Signal(str)
     disconnected = Signal(str, bool)  # reason, hostInitiated
-    pairRequired = Signal(bool, int)  # wrong, attemptsLeft
+    pairRequired = Signal(str)  # 本次握手派生的 6 位 SAS 数字，需与 Mac 屏幕核对
     clipOffer = Signal(dict)
     videoConfig = Signal(int, int, int)
     pong = Signal(float)
@@ -124,9 +127,9 @@ class ControlWorker(threading.Thread):
         self._stop_evt = threading.Event()
         self._pair_q = queue.Queue()
 
-    def answer_pair(self, code):
-        """主线程弹框拿到配对码后交回给等待中的控制线程；None 表示取消。"""
-        self._pair_q.put(code)
+    def answer_pair(self, confirm):
+        """主线程比对数字后交回给等待中的控制线程；False 表示取消配对。"""
+        self._pair_q.put(bool(confirm))
 
     def run(self):
         try:
@@ -170,18 +173,25 @@ class ControlWorker(threading.Thread):
                 msg = ch.recv_json()
                 t = msg.get("t")
                 if t == "pair":
-                    wrong = bool(msg.get("wrong"))
-                    left = int(msg.get("left", 3))
+                    if msg.get("v") != 3:
+                        try:
+                            ch.send_json({"t": "pair_cancel"})
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self.bridge.connectFailed.emit("被控端版本过旧，请更新 Mac 被控端后重新配对")
+                        ch.close()
+                        return
+                    sas = pair_sas(info["session_bytes"], info["salt"])
                     self._pair_q = queue.Queue()
-                    self.bridge.pairRequired.emit(wrong, left)
+                    self.bridge.pairRequired.emit(sas)
                     try:
-                        code = self._pair_q.get(timeout=125.0)
+                        confirm = self._pair_q.get(timeout=125.0)
                     except queue.Empty:
-                        code = None
+                        confirm = False
                     if self._stop_evt.is_set():
                         ch.close()
                         return
-                    if code is None:
+                    if not confirm:
                         try:
                             ch.send_json({"t": "pair_cancel"})
                         except Exception:  # noqa: BLE001
@@ -189,7 +199,7 @@ class ControlWorker(threading.Thread):
                         self.bridge.connectFailed.emit("已取消配对")
                         ch.close()
                         return
-                    ch.send_json({"t": "pair_code", "code": str(code)})
+                    ch.send_json({"t": "pair_confirm"})
                     continue
                 if t == "welcome":
                     welcome = msg
@@ -293,12 +303,12 @@ class ControlWorker(threading.Thread):
 
 
 class VideoWorker(threading.Thread):
-    def __init__(self, bridge: Bridge, host: str, port: int, token: bytes, key: bytes, width: int, height: int, store: FrameStore):
+    def __init__(self, bridge: Bridge, host: str, port: int, auth_key: bytes, key: bytes, width: int, height: int, store: FrameStore):
         super().__init__(daemon=True, name="mcr.video")
         self.bridge = bridge
         self.host = host
         self.port = port
-        self.token = token
+        self.auth_key = auth_key
         self.key = key
         self.width = width
         self.height = height
@@ -312,7 +322,7 @@ class VideoWorker(threading.Thread):
         while not self._stop_evt.is_set():
             vr = None
             try:
-                vr = VideoReceiver(self.host, self.port, self.token, self.key)
+                vr = VideoReceiver(self.host, self.port, self.auth_key, self.key)
                 with self._lock:
                     self._vr = vr
                 if self._stop_evt.is_set():
@@ -374,12 +384,12 @@ class VideoWorker(threading.Thread):
 class FileWorker(threading.Thread):
     """串行处理剪贴板文件/图片的下载与上传任务。"""
 
-    def __init__(self, bridge: Bridge, host: str, port: int, token: bytes, send_key: bytes, recv_key: bytes, share_store=None):
+    def __init__(self, bridge: Bridge, host: str, port: int, auth_key: bytes, send_key: bytes, recv_key: bytes, share_store=None):
         super().__init__(daemon=True, name="mcr.files")
         self.bridge = bridge
         self.host = host
         self.port = port
-        self.token = token
+        self.auth_key = auth_key
         self.send_key = send_key
         self.recv_key = recv_key
         self.share_store = share_store
@@ -425,7 +435,7 @@ class FileWorker(threading.Thread):
     def _ensure_fc(self):
         if self._fc is not None:
             return self._fc
-        fc = FileChannel(self.host, self.port, self.token, self.send_key, self.recv_key)
+        fc = FileChannel(self.host, self.port, self.auth_key, self.send_key, self.recv_key)
         self._fc = fc
         return fc
 
@@ -490,6 +500,7 @@ class FileWorker(threading.Thread):
         cur_declared = -1
         cur_written = 0
         files = []
+        used_paths = set()
         total_bytes = 0
         last_emit = 0.0
         try:
@@ -511,6 +522,10 @@ class FileWorker(threading.Thread):
                             cur_fh = None
                             cur_path = None
                             continue
+                        if os.name == "nt":
+                            # Windows：非法字符/保留名/尾部点空格净化，且大小写不敏感去重
+                            parts = [sanitize_filename(p, windows=True) for p in parts]
+                            parts = unique_rel_path(parts, used_paths, case_insensitive=True)
                         cur_path = os.path.join(dest, *parts)
                         os.makedirs(os.path.dirname(cur_path), exist_ok=True)
                         cur_fh = open(cur_path, "wb")

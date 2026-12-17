@@ -14,6 +14,22 @@ import sys
 log = logging.getLogger("mcr.main")
 
 
+def apply_dark_title_bar(win):
+    """Windows 10/11：把系统标题栏切到深色模式，与界面主题保持一致。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        hwnd = int(win.winId())
+        value = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE：Win10 20H1+ 为 20，旧版为 19
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)) == 0:
+                break
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main():
     from mcr_log import init_logging
 
@@ -29,17 +45,19 @@ def main():
     app.setOrganizationName("MCodeRemote")
     app.setApplicationName("client")
     app.setApplicationDisplayName("guang's 远程")
+    app.setStyle("Fusion")  # 统一各平台控件基线，避免原生亮色控件混在深色界面里
     ic = app_icon()
     if not ic.isNull():
         app.setWindowIcon(ic)
     app.setStyleSheet(STYLE)
     font = app.font()
     font.setFamilies(["Microsoft YaHei UI", "PingFang SC", "Segoe UI", "Helvetica Neue"])
-    font.setPointSize(13 if os.name == "nt" else 12)
+    # 字号统一由 STYLE 里的 px 控制（原先 setPointSize 会被 QSS 的 px 覆盖，实际字号偏小）
     app.setFont(font)
 
     win = MainWindow()
     win.show()
+    apply_dark_title_bar(win)
 
     auto = os.environ.get("MCR_AUTOCONNECT", "").strip()
     if auto:

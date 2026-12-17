@@ -14,9 +14,9 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -51,15 +51,37 @@ QLineEdit:focus { border: 1px solid #4c8dff; }
 QPushButton { background: #252a33; border: 1px solid #363d49; border-radius: 6px; padding: 5px 12px; color: #e8eaed; }
 QPushButton:hover { background: #2d333e; }
 QPushButton:pressed { background: #20242c; }
-QPushButton:disabled { color: #6b7280; }
+QPushButton:disabled { color: #8b95a1; }
 QPushButton#primary { background: #2f6fed; border: 1px solid #2f6fed; color: white; font-weight: 600; }
 QPushButton#primary:hover { background: #4480ff; }
 QPushButton:checked { background: #2f4d8a; border-color: #4c8dff; color: #ffffff; }
 QComboBox { background: #0f1115; border: 1px solid #333a45; border-radius: 6px; padding: 4px 8px; color: #e8eaed; }
 QComboBox:disabled { color: #7d8590; background: #171a1f; }
 QComboBox QAbstractItemView { background: #1c1f25; color: #e8eaed; selection-background-color: #2f6fed; }
-QCheckBox { spacing: 5px; }
-QCheckBox:disabled { color: #6b7280; }
+QCheckBox { spacing: 6px; color: #e8eaed; }
+QCheckBox:disabled { color: #8b95a1; }
+QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid #4a5361; border-radius: 4px; background: #0f1115; }
+QCheckBox::indicator:hover { border-color: #4c8dff; }
+QCheckBox::indicator:checked { background: #2f6fed; border-color: #6ea8ff; }
+QCheckBox::indicator:checked:hover { background: #4480ff; }
+QCheckBox::indicator:disabled { border-color: #2a2f38; background: #171a1f; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
+QScrollBar::handle:vertical { background: #333a45; border-radius: 5px; min-height: 28px; }
+QScrollBar::handle:vertical:hover { background: #465062; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QScrollBar:horizontal { background: transparent; height: 10px; margin: 0; }
+QScrollBar::handle:horizontal { background: #333a45; border-radius: 5px; min-width: 28px; }
+QScrollBar::handle:horizontal:hover { background: #465062; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
+QMenu { background: #1c1f25; border: 1px solid #2a2f38; padding: 4px; }
+QMenu::item { padding: 5px 18px; border-radius: 4px; }
+QMenu::item:selected { background: #2f4d8a; }
+QMenu::item:disabled { color: #8b95a1; }
+QMenu::separator { height: 1px; background: #2a2f38; margin: 4px 8px; }
+QToolTip { background: #1c1f25; color: #e8eaed; border: 1px solid #2a2f38; padding: 4px 6px; }
+QDialog { background: #14161a; }
 QStatusBar { background: #1c1f25; border-top: 1px solid #2a2f38; color: #aeb7c2; }
 QStatusBar::item { border: none; }
 QLabel { background: transparent; }
@@ -77,6 +99,10 @@ MOD_KEYS = {
 }
 
 BUTTON_MAP = {Qt.MouseButton.LeftButton: "l", Qt.MouseButton.RightButton: "r", Qt.MouseButton.MiddleButton: "m"}
+
+# 与被控端 handleUpload 的配额保持一致，超限时在客户端提前拦下，避免白传大文件
+MAX_UPLOAD_BYTES = 4 * 1024 ** 3
+MAX_UPLOAD_FILES = 5000
 
 
 def asset_path(name: str) -> str:
@@ -197,23 +223,31 @@ class VideoWidget(QWidget):
     def _draw_placeholder(self, p):
         w, h = self.width(), self.height()
         ctrl = self.ctrl
+        accent = QColor("#e8eaed")
+        last_error = getattr(ctrl, "_last_error", "")
+        disconnected_reason = getattr(ctrl, "_disconnected_reason", "")
         if ctrl.connecting or ctrl.reconnecting:
             main_text = "正在重连 Mac…" if ctrl.reconnecting else "正在连接 Mac…"
             if ctrl.reconnecting:
                 sub = "网络恢复后会自动重新连接；点击「断开」可取消"
             else:
-                sub = "如果 Mac 上弹出 6 位配对码，请在弹框里输入；被控端开启「每次连接需确认」时还会显示配对码"
+                sub = "首次连接时 Mac 和这台电脑会各自算出同一组 6 位数字，核对一致后在两端分别点确认即可配对"
         elif ctrl.connected:
             main_text = "正在等待画面…"
             sub = "首次连接需要 1~2 秒获取画面"
-        elif getattr(ctrl, "_last_error", ""):
+        elif last_error:
             main_text = "连接失败"
-            sub = ctrl._last_error
+            sub = last_error
+            accent = QColor("#ff9b8a")
+        elif disconnected_reason:
+            main_text = disconnected_reason
+            sub = "点击上方「连接」可重新连接；局域网内的 Mac 会每 4 秒自动刷新"
+            accent = QColor("#ffd08a")
         else:
             main_text = "guang's 远程"
-            sub = "在 Mac 上启动「guang's 远程被控端」后，直接点上方「发现设备」里自动搜到的 Mac（新设备需输入 Mac 上显示的 6 位配对码）；也可以手动输入地址后点「连接」"
+            sub = "在 Mac 上启动「guang's 远程被控端」后，直接点上方「发现设备」里自动搜到的 Mac（新设备需核对 Mac 屏幕上显示的 6 位数字并确认）；也可以手动输入地址后点「连接」"
 
-        p.setPen(QColor("#e8eaed"))
+        p.setPen(accent)
         f = QFont(self.font())
         f.setPixelSize(30)
         f.setBold(True)
@@ -224,17 +258,20 @@ class VideoWidget(QWidget):
         f2 = QFont(self.font())
         f2.setPixelSize(15)
         p.setFont(f2)
-        p.drawText(QRectF(60, h / 2 - 46, w - 120, 92), Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap, sub)
+        sub_w = min(w - 120, 600)
+        p.drawText(QRectF((w - sub_w) / 2, h / 2 - 46, sub_w, 112), Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap, sub)
 
-        p.setPen(QColor("#5c6670"))
-        f3 = QFont(self.font())
-        f3.setPixelSize(13)
-        p.setFont(f3)
-        p.drawText(
-            QRectF(60, h / 2 + 60, w - 120, 60),
-            Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap,
-            "局域网直连 · 多档画质 · 剪贴板文字 / 图片 / 文件互通 · 双向声音 · F11 全屏",
-        )
+        if not (ctrl.connecting or ctrl.reconnecting) and not ctrl.connected and not last_error and not disconnected_reason:
+            p.setPen(QColor("#8b95a1"))
+            f3 = QFont(self.font())
+            f3.setPixelSize(13)
+            p.setFont(f3)
+            tag_w = min(w - 120, 600)
+            p.drawText(
+                QRectF((w - tag_w) / 2, h / 2 + 76, tag_w, 30),
+                Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap,
+                "局域网直连 · 多档画质 · 剪贴板文字 / 图片 / 文件互通 · 双向声音 · F11 全屏",
+            )
 
     # ---------- coordinate helpers ----------
 
@@ -449,6 +486,46 @@ class VideoWidget(QWidget):
             cb()
 
 
+class PairConfirmDialog(QDialog):
+    """首次配对确认：显示本端由握手密钥算出的 6 位 SAS 数字，与 Mac 屏幕上的数字核对后确认。"""
+
+    def __init__(self, parent, sas):
+        super().__init__(parent)
+        self.setWindowTitle("配对确认 · guang's 远程")
+        self.setModal(True)
+        self.setFixedWidth(400)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 14)
+        lay.setSpacing(10)
+        tip = QLabel("请把这台 Windows 上显示的 6 位数字，与 Mac 屏幕「配对确认」窗口里的数字比对：")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+        code_lbl = QLabel(str(sas))
+        code_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        code_lbl.setStyleSheet(
+            "QLabel { font-size: 34px; font-weight: 700; letter-spacing: 8px; color: #ffffff; "
+            "background: #0f1115; border: 1px solid #333a45; border-radius: 8px; padding: 12px; }"
+        )
+        code_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(code_lbl)
+        warn = QLabel("如果 Mac 上显示的不是这 6 位数字，请点「取消」——可能有人在中间转发连接。")
+        warn.setWordWrap(True)
+        warn.setStyleSheet("color: #ffd08a;")
+        lay.addWidget(warn)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(self.reject)
+        row.addWidget(cancel)
+        ok = QPushButton("数字一致，继续")
+        ok.setObjectName("primary")
+        ok.setDefault(True)
+        ok.clicked.connect(self.accept)
+        row.addWidget(ok)
+        lay.addLayout(row)
+
+
 class MainWindow(QMainWindow):
     QUALITIES = [
         ("省流 960·15fps", "low"),
@@ -462,9 +539,9 @@ class MainWindow(QMainWindow):
     RECONNECT_DELAYS = [0.6, 1.2, 2.0, 3.0, 5.0, 8.0]
     MAX_RECONNECT = 30
 
-    def __init__(self):
+    def __init__(self, settings=None):
         super().__init__()
-        self.settings = QSettings("MCodeRemote", "client")
+        self.settings = settings if settings is not None else QSettings("MCodeRemote", "client")
         self.keymap = load_keymap(self.settings)
         self._video_desc = ""
         self.device_store = DeviceStore()
@@ -480,6 +557,7 @@ class MainWindow(QMainWindow):
         self._reconnect_attempts = 0
         self._connect_target = None
         self._last_error = ""
+        self._disconnected_reason = ""
         self._force_quit = False
         self._tray_min_notified = False
         self._discovering = False
@@ -524,6 +602,12 @@ class MainWindow(QMainWindow):
         if not ic.isNull():
             self.setWindowIcon(ic)
         self.resize(1280, 820)
+        scr = QGuiApplication.primaryScreen()
+        if scr is not None:
+            avail = scr.availableGeometry()
+            # 默认窗口不超出当前屏幕可用区域（1366×768 等笔记本上 820 高会超出屏幕）
+            self.setMinimumSize(min(960, avail.width()), min(600, avail.height()))
+            self.resize(max(640, min(1280, int(avail.width() * 0.92))), max(480, min(820, int(avail.height() * 0.92))))
         self._build_ui()
         self._update_quality_tooltip()
         self._wire_bridge()
@@ -546,6 +630,7 @@ class MainWindow(QMainWindow):
 
         bar = QFrame()
         bar.setObjectName("toolbar")
+        self._toolbar = bar
         bar_v = QVBoxLayout(bar)
         bar_v.setContentsMargins(10, 6, 10, 6)
         bar_v.setSpacing(5)
@@ -637,7 +722,7 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.keymap_btn)
 
         self.clip_chk = QCheckBox("同步剪贴板")
-        self.clip_chk.setChecked(True)
+        self.clip_chk.setChecked(self.settings.value("clip_enabled", True, type=bool))
         self.clip_chk.setToolTip("文字、图片、文件在 Windows 与 Mac 剪贴板之间双向同步")
         self.clip_chk.toggled.connect(self._on_clip_toggled)
         row2.addWidget(self.clip_chk)
@@ -815,7 +900,7 @@ class MainWindow(QMainWindow):
             for i, d in enumerate(found):
                 paired = self.device_store.is_paired(d.get("device", ""))
                 known = self.device_store.devices.get(d.get("device", "")) if hasattr(self.device_store, "devices") else None
-                suffix = "已配对" if paired else "新设备·需配对码"
+                suffix = "已配对" if paired else "新设备·需确认"
                 label = f"{d['name']} · {d['ip']}（{suffix}）"
                 item = {
                     "addr": f"{d['ip']}:{d['port']}",
@@ -886,8 +971,9 @@ class MainWindow(QMainWindow):
         self._connect_target = (host, port)
         self._reconnect_attempts = 0
         self._user_wanted_connect = True
-        self._reconnecting = False
+        self.reconnecting = False
         self._last_error = ""
+        self._disconnected_reason = ""
         self._connect_once()
 
     def _connect_once(self):
@@ -914,19 +1000,12 @@ class MainWindow(QMainWindow):
         )
         self.control.start()
 
-    def _on_pair_required(self, wrong, left):
+    def _on_pair_required(self, sas):
         ctrl = self.control
         if ctrl is None:
             return
-        if wrong:
-            prompt = f"配对码不正确，还可再试 {left} 次。\n请重新输入 Mac 上「配对确认」窗口显示的 6 位数字："
-        else:
-            prompt = "请在 Mac 屏幕上查看「配对确认」窗口里的 6 位配对码，输入到这里："
-        text, ok = QInputDialog.getText(self, "配对确认", prompt, QLineEdit.EchoMode.Normal, "")
-        if not ok or not text.strip():
-            ctrl.answer_pair(None)
-            return
-        ctrl.answer_pair("".join(ch for ch in text if ch.isdigit()))
+        dlg = PairConfirmDialog(self, sas)
+        ctrl.answer_pair(dlg.exec() == QDialog.DialogCode.Accepted)
 
     def _on_connected(self, welcome):
         self.connecting = False
@@ -948,7 +1027,7 @@ class MainWindow(QMainWindow):
             self.bridge,
             self.control.host,
             self.base_port + 2,
-            self.keys["token"],
+            self.keys["file_auth_key"],
             self.keys["c2f_key"],
             self.keys["h2f_key"],
             share_store=self.share_store,
@@ -995,6 +1074,7 @@ class MainWindow(QMainWindow):
             return
         self._user_wanted_connect = False
         self._last_error = reason
+        self._disconnected_reason = ""
         self.connect_btn.setText("连接")
         self.addr_edit.setEnabled(True)
         self.discover_combo.setEnabled(True)
@@ -1083,6 +1163,7 @@ class MainWindow(QMainWindow):
         self._cancel_reconnect_timer()
         self._teardown_session()
         self._last_error = ""
+        self._disconnected_reason = state_text or ""
         self.connect_btn.setText("连接")
         self.addr_edit.setEnabled(True)
         self.discover_combo.setEnabled(True)
@@ -1100,6 +1181,7 @@ class MainWindow(QMainWindow):
         self._set_state(state_text)
         if self.isFullScreen():
             self.showNormal()
+        self._set_fullscreen_chrome(True)
         if not self._discover_timer.isActive() and not self._force_quit:
             self._discover_timer.start()
 
@@ -1120,7 +1202,7 @@ class MainWindow(QMainWindow):
             self.bridge,
             self.control.host,
             self.base_port + 1,
-            self.keys["token"],
+            self.keys["video_auth_key"],
             self.keys["video_key"],
             w,
             h,
@@ -1174,6 +1256,8 @@ class MainWindow(QMainWindow):
                 self._suspend_video()
             else:
                 self._resume_video_if_needed()
+            if getattr(self, "_toolbar", None) is not None:
+                self._set_fullscreen_chrome(not self.isFullScreen())
 
     def _update_quality_tooltip(self, w=0, h=0, fps=0):
         if w and h:
@@ -1244,7 +1328,7 @@ class MainWindow(QMainWindow):
             self.bridge,
             self.control.host,
             self.base_port + 3,
-            self.keys["token"],
+            self.keys["audio_auth_key"],
             self.keys["audio_send_key"],
             self.keys["audio_recv_key"],
             self.audio_player.buffer,
@@ -1441,6 +1525,9 @@ class MainWindow(QMainWindow):
         if not entries:
             self._on_transfer("剪贴板中的文件夹为空，未发送")
             return
+        if total > MAX_UPLOAD_BYTES or len(entries) > MAX_UPLOAD_FILES:
+            self._on_transfer(f"内容超过单次上传上限（最多 4GB / {MAX_UPLOAD_FILES} 个文件），未发送")
+            return
         if total > 2 * 1024 ** 3:
             ans = QMessageBox.question(
                 self,
@@ -1453,6 +1540,7 @@ class MainWindow(QMainWindow):
         self._on_transfer(f"正在发送 {len(entries)} 个文件到 Mac…")
 
     def _on_clip_toggled(self, checked):
+        self.settings.setValue("clip_enabled", checked)
         if not checked:
             self._on_transfer("已暂停剪贴板同步")
 
@@ -1568,6 +1656,12 @@ class MainWindow(QMainWindow):
                 total += os.path.getsize(e["abspath"])
             except OSError:
                 pass
+        if total > MAX_UPLOAD_BYTES or len(entries) > MAX_UPLOAD_FILES:
+            msg = f"内容超过单次上传上限（最多 4GB / {MAX_UPLOAD_FILES} 个文件），未发送"
+            if self.share_dialog is not None:
+                self.share_dialog.hint_lbl.setText(msg)
+            self._on_transfer(msg)
+            return
         if total > 2 * 1024 ** 3:
             ans = QMessageBox.question(
                 self,
@@ -1611,11 +1705,19 @@ class MainWindow(QMainWindow):
         if self.transfer_lbl.text() == getattr(self, "_transfer_last", None):
             self.transfer_lbl.setText("")
 
+    def _set_fullscreen_chrome(self, visible):
+        self._toolbar.setVisible(visible)
+        sb = self.statusBar()
+        if sb is not None:
+            sb.setVisible(visible)
+
     def toggle_fullscreen(self):
         if self.isFullScreen():
             self.showNormal()
+            self._set_fullscreen_chrome(True)
         else:
             self.showFullScreen()
+            self._set_fullscreen_chrome(False)
         self.video.setFocus()
         self._schedule_video_config()
 

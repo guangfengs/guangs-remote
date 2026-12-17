@@ -1,7 +1,49 @@
-"""guang's 远程 — 本机设备 ID 与已配对设备（被控端）凭证存储。"""
+"""guang's 远程 — 本机设备 ID 与已配对设备（被控端）凭证存储。
+
+Windows 上用 DPAPI（CryptProtectData，当前用户范围）加密已配对密钥后再落盘；
+非 Windows 保持原有 hex 明文存储（文件权限 0600）。
+"""
+import base64
+import ctypes
 import json
 import os
 import threading
+
+
+def _dpapi_call(fn_name: str, data: bytes):
+    """调用 crypt32 DPAPI 加/解密；非 Windows 或失败返回 None。"""
+    if os.name != "nt":
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _Blob(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        fn = getattr(crypt32, fn_name)
+        fn.argtypes = [
+            ctypes.POINTER(_Blob), ctypes.c_void_p, ctypes.POINTER(_Blob),
+            ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_Blob),
+        ]
+        fn.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        buf = ctypes.create_string_buffer(data, len(data))
+        blob_in = _Blob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
+        blob_out = _Blob()
+        CRYPTPROTECT_UI_FORBIDDEN = 0x1
+        ok = fn(ctypes.byref(blob_in), None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(blob_out))
+        if not ok:
+            return None
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _default_path() -> str:
@@ -56,16 +98,44 @@ class DeviceStore:
             need_save = True
         devs = data.get("devices")
         if isinstance(devs, dict):
-            self.devices = {k: v for k, v in devs.items() if isinstance(v, dict)}
+            for k, v in devs.items():
+                if not isinstance(v, dict):
+                    continue
+                entry = dict(v)
+                if entry.get("secret"):
+                    if os.name == "nt":
+                        # 旧版明文密钥：本次加载后重写为 DPAPI 密文
+                        need_save = True
+                elif entry.get("secret_dpapi") and os.name == "nt":
+                    try:
+                        raw = _dpapi_call("CryptUnprotectData", base64.b64decode(entry["secret_dpapi"]))
+                    except Exception:  # noqa: BLE001
+                        raw = None
+                    if raw:
+                        entry["secret"] = raw.decode("ascii", "ignore")
+                    # 解密失败（换机/换用户等）时该条目等同未配对，等待用户重新配对
+                self.devices[k] = entry
         if need_save:
             self._save()
 
     def _save(self):
         try:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            out = {}
+            for k, v in self.devices.items():
+                entry = dict(v)
+                if os.name == "nt":
+                    secret = entry.pop("secret", None)
+                    if secret:
+                        protected = _dpapi_call("CryptProtectData", str(secret).encode("ascii", "ignore"))
+                        if protected is not None:
+                            entry["secret_dpapi"] = base64.b64encode(protected).decode("ascii")
+                        else:
+                            entry["secret"] = secret  # DPAPI 不可用时回退明文
+                out[k] = entry
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({"self_id": self.self_id, "devices": self.devices}, fh, ensure_ascii=False, indent=2)
+                json.dump({"self_id": self.self_id, "devices": out}, fh, ensure_ascii=False, indent=2)
             os.replace(tmp, self.path)
             try:
                 os.chmod(self.path, 0o600)

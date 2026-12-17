@@ -184,10 +184,13 @@ final class ClipboardManager {
 
     // MARK: - Applying remote clipboard (must run on main queue)
 
+    // 远端同步写入只在本机生效，不参与通用剪贴板（Universal Clipboard），
+    // 避免 Windows 端复制内容经 Mac 反复同步到 iPhone 触发「从这台电脑粘贴」提示。
     func applyRemoteText(_ text: String) {
         DispatchQueue.main.async {
+            guard self.enabled else { return }
             let pb = NSPasteboard.general
-            pb.clearContents()
+            _ = pb.prepareForNewContents(with: .currentHostOnly)
             pb.setString(text, forType: .string)
             self.lastChangeCount = pb.changeCount
         }
@@ -195,25 +198,26 @@ final class ClipboardManager {
 
     func applyRemoteImage(pngData: Data) {
         DispatchQueue.main.async {
+            guard self.enabled else { return }
             guard let img = NSImage(data: pngData) else { return }
             let pb = NSPasteboard.general
             let tiff = img.tiffRepresentation
-            pb.clearContents()
-            var types: [NSPasteboard.PasteboardType] = [.png]
-            if tiff != nil { types.insert(.tiff, at: 0) }
-            pb.declareTypes(types, owner: nil)
-            if let tiff = tiff { pb.setData(tiff, forType: .tiff) }
-            pb.setData(pngData, forType: .png)
+            let item = NSPasteboardItem()
+            if let tiff = tiff { item.setData(tiff, forType: .tiff) }
+            item.setData(pngData, forType: .png)
+            _ = pb.prepareForNewContents(with: .currentHostOnly)
+            pb.writeObjects([item])
             self.lastChangeCount = pb.changeCount
         }
     }
 
     func applyRemoteFiles(_ urls: [URL]) {
         DispatchQueue.main.async {
+            guard self.enabled else { return }
             let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
             guard !existing.isEmpty else { return }
             let pb = NSPasteboard.general
-            pb.clearContents()
+            _ = pb.prepareForNewContents(with: .currentHostOnly)
             pb.writeObjects(existing as [NSURL])
             self.lastChangeCount = pb.changeCount
         }
